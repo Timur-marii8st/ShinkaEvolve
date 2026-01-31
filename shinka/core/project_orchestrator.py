@@ -1,0 +1,439 @@
+"""
+Project Mode Orchestrator for Evo-Software-Factory.
+
+Coordinates Research, Developer, and Predator agents in evolution loop.
+"""
+
+import logging
+import json
+from pathlib import Path
+from typing import Optional, List, Dict, Any, Tuple
+from dataclasses import dataclass
+
+from shinka.database import Program
+from shinka.agents import ResearchAgent, OpenHandsDeveloper, PredatorAgent
+from shinka.utils import GitManager
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ProjectEvolutionResult:
+    """Result from a project evolution step."""
+    
+    success: bool
+    new_program: Optional[Program] = None
+    prd: Optional[str] = None
+    test_results: Optional[Dict[str, Any]] = None
+    fitness: float = 0.0
+    error_message: Optional[str] = None
+    generation_log: Optional[str] = None
+    metadata: Dict[str, Any] = None
+    
+    def __post_init__(self):
+        if self.metadata is None:
+            self.metadata = {}
+
+
+class ProjectOrchestrator:
+    """
+    Orchestrates project mode evolution using multiple agents.
+    
+    Workflow:
+    1. Research Agent: Generate/use PRD
+    2. Developer Agent: Implement features
+    3. Predator Agent: Generate adversarial tests
+    4. Evaluate: Run tests and calculate fitness
+    """
+    
+    def __init__(
+        self,
+        git_manager: GitManager,
+        research_agent: Optional[ResearchAgent] = None,
+        developer_agent: Optional[OpenHandsDeveloper] = None,
+        predator_agent: Optional[PredatorAgent] = None,
+        results_dir: str = "./results",
+        verbose: bool = True
+    ):
+        """Initialize the orchestrator."""
+        self.git_manager = git_manager
+        self.research_agent = research_agent
+        self.developer_agent = developer_agent
+        self.predator_agent = predator_agent
+        self.results_dir = Path(results_dir)
+        self.verbose = verbose
+        
+        if self.verbose:
+            logger.info("Project Orchestrator initialized")
+    
+    def initialize_generation_zero(
+        self,
+        project_idea: str,
+        project_language: str = "python",
+        project_domain: Optional[str] = None,
+        template_path: Optional[str] = None
+    ) -> ProjectEvolutionResult:
+        """
+        Initialize generation 0 using Research Agent.
+        
+        Args:
+            project_idea: High-level project description
+            project_language: Target programming language
+            project_domain: Domain (web, ml, cli, library)
+            template_path: Optional template directory
+            
+        Returns:
+            ProjectEvolutionResult with initial program
+        """
+        if self.verbose:
+            logger.info("Initializing Generation 0...")
+        
+        generation_log = []
+        
+        try:
+            # Step 1: Research and generate PRD
+            if self.research_agent:
+                if self.verbose:
+                    logger.info("Step 1: Generating PRD...")
+                
+                research_result = self.research_agent.research_project(
+                    project_idea=project_idea,
+                    target_language=project_language,
+                    domain=project_domain
+                )
+                
+                if not research_result.success:
+                    return ProjectEvolutionResult(
+                        success=False,
+                        error_message=f"Research failed: {research_result.error_message}"
+                    )
+                
+                prd = research_result.prd
+                generation_log.append("PRD generated successfully")
+            else:
+                # Use template or basic PRD
+                prd = self._create_basic_prd(project_idea, project_language)
+                generation_log.append("Using basic PRD template")
+            
+            # Step 2: Initialize repository
+            repo_path = self.results_dir / "gen_0" / "repo"
+            repo_path.mkdir(parents=True, exist_ok=True)
+            
+            if template_path:
+                # Copy template
+                import shutil
+                shutil.copytree(template_path, repo_path, dirs_exist_ok=True)
+                generation_log.append(f"Copied template from {template_path}")
+            
+            # Update git manager repo path
+            self.git_manager.repo_path = repo_path
+            self.git_manager.init_repository()
+            generation_log.append("Repository initialized")
+            
+            # Save PRD
+            prd_path = repo_path / "PRD.md"
+            prd_path.write_text(prd, encoding="utf-8")
+            generation_log.append("PRD saved")
+            
+            # Step 3: Initial commit
+            commit_hash = self.git_manager.commit_changes(
+                message="Initial commit: Generation 0",
+                author="EvolutionRunner <evolution@shinka.ai>"
+            )
+            generation_log.append(f"Initial commit: {commit_hash[:8]}")
+            
+            # Step 4: Create initial program
+            initial_program = Program(
+                id="gen_0_init",
+                code="",  # No single file in project mode
+                combined_score=0.0,
+                generation=0,
+                repo_path=str(repo_path),
+                git_branch="main",
+                git_commit=commit_hash,
+                artifacts={
+                    "prd": prd,
+                    "project_idea": project_idea,
+                    "language": project_language,
+                    "domain": project_domain
+                }
+            )
+            
+            return ProjectEvolutionResult(
+                success=True,
+                new_program=initial_program,
+                prd=prd,
+                generation_log="\n".join(generation_log),
+                metadata={
+                    "repo_path": str(repo_path),
+                    "commit_hash": commit_hash
+                }
+            )
+            
+        except Exception as e:
+            import traceback
+            logger.error(f"Generation 0 initialization failed: {e}")
+            logger.error(traceback.format_exc())
+            return ProjectEvolutionResult(
+                success=False,
+                error_message=str(e),
+                generation_log="\n".join(generation_log)
+            )
+    
+    def evolve_project(
+        self,
+        parent_program: Program,
+        generation: int,
+        mutation_strategy: str = "feature_addition"
+    ) -> ProjectEvolutionResult:
+        """
+        Evolve a project to the next generation.
+        
+        Args:
+            parent_program: Parent program to evolve from
+            generation: Current generation number
+            mutation_strategy: Type of mutation to apply
+            
+        Returns:
+            ProjectEvolutionResult with evolved program
+        """
+        if self.verbose:
+            logger.info(f"Evolving Generation {generation}...")
+        
+        generation_log = []
+        
+        try:
+            # Step 1: Create new branch for this generation
+            parent_repo = Path(parent_program.repo_path)
+            new_repo = self.results_dir / f"gen_{generation}" / "repo"
+            new_repo.mkdir(parents=True, exist_ok=True)
+            
+            # Copy parent repository
+            import shutil
+            shutil.copytree(parent_repo, new_repo, dirs_exist_ok=True)
+            generation_log.append(f"Copied parent repo to {new_repo}")
+            
+            # Initialize git manager for new repo
+            self.git_manager.repo_path = str(new_repo)
+            
+            # Create new branch
+            branch_name = f"gen_{generation}"
+            self.git_manager.create_branch(
+                branch_name=branch_name,
+                from_commit=parent_program.git_commit
+            )
+            generation_log.append(f"Created branch: {branch_name}")
+            
+            # Step 2: Get PRD from parent
+            prd = parent_program.artifacts.get("prd", "")
+            if not prd:
+                return ProjectEvolutionResult(
+                    success=False,
+                    error_message="No PRD found in parent program"
+                )
+            
+            # Step 3: Developer Agent implements mutation
+            if self.developer_agent:
+                if self.verbose:
+                    logger.info("Step 3: Developer implementing changes...")
+                
+                task_description = self._generate_task_description(
+                    mutation_strategy, prd, generation
+                )
+                
+                dev_result = self.developer_agent.execute(
+                    repo_path=str(new_repo),
+                    task_description=task_description,
+                    context=prd
+                )
+                
+                if not dev_result.success:
+                    return ProjectEvolutionResult(
+                        success=False,
+                        error_message=f"Development failed: {dev_result.error_message}",
+                        generation_log="\n".join(generation_log)
+                    )
+                
+                generation_log.append(f"Developer modified {len(dev_result.modified_files)} files")
+            else:
+                generation_log.append("No developer agent - manual changes required")
+            
+            # Step 4: Commit changes
+            commit_hash = self.git_manager.commit_changes(
+                message=f"Generation {generation}: {mutation_strategy}",
+                author="DeveloperAgent <developer@shinka.ai>"
+            )
+            generation_log.append(f"Committed changes: {commit_hash[:8]}")
+            
+            # Step 5: Predator Agent generates tests
+            test_suites = []
+            if self.predator_agent:
+                if self.verbose:
+                    logger.info("Step 5: Predator generating tests...")
+                
+                test_result = self.predator_agent.generate_tests(
+                    prd=prd,
+                    target_language=parent_program.artifacts.get("language", "python"),
+                    test_types=["unit", "integration"],
+                    coverage_target=0.8
+                )
+                
+                if test_result.success:
+                    # Save test suites
+                    test_dir = new_repo / "tests"
+                    for suite in test_result.test_suites:
+                        test_file = self.predator_agent.save_test_suite(
+                            suite, str(test_dir)
+                        )
+                        test_suites.append(str(test_file))
+                    
+                    generation_log.append(f"Generated {test_result.total_tests} tests")
+                else:
+                    generation_log.append(f"Test generation failed: {test_result.error_message}")
+            
+            # Step 6: Run tests and calculate fitness
+            fitness, test_results = self._evaluate_project(new_repo, test_suites)
+            generation_log.append(f"Fitness: {fitness:.3f}")
+            
+            # Step 7: Create new program
+            new_program = Program(
+                id=f"gen_{generation}_{parent_program.id}",
+                code="",  # No single file in project mode
+                combined_score=fitness,
+                generation=generation,
+                parent_id=parent_program.id,
+                repo_path=str(new_repo),
+                git_branch=branch_name,
+                git_commit=commit_hash,
+                artifacts={
+                    "prd": prd,
+                    "test_suites": test_suites,
+                    "test_results": test_results,
+                    "mutation_strategy": mutation_strategy,
+                    "language": parent_program.artifacts.get("language"),
+                    "domain": parent_program.artifacts.get("domain")
+                }
+            )
+            
+            return ProjectEvolutionResult(
+                success=True,
+                new_program=new_program,
+                prd=prd,
+                test_results=test_results,
+                fitness=fitness,
+                generation_log="\n".join(generation_log),
+                metadata={
+                    "repo_path": str(new_repo),
+                    "commit_hash": commit_hash,
+                    "branch_name": branch_name
+                }
+            )
+            
+        except Exception as e:
+            logger.error(f"Project evolution failed: {e}")
+            return ProjectEvolutionResult(
+                success=False,
+                error_message=str(e),
+                generation_log="\n".join(generation_log)
+            )
+    
+    def _create_basic_prd(self, project_idea: str, language: str) -> str:
+        """Create a basic PRD template."""
+        return f"""# Product Requirements Document
+
+## 1. Project Overview
+
+{project_idea}
+
+## 2. Objectives
+
+- Implement core functionality
+- Ensure code quality and testing
+- Follow best practices for {language}
+
+## 3. Functional Requirements
+
+### Core Features
+- [ ] Implement main functionality
+- [ ] Add error handling
+- [ ] Add input validation
+- [ ] Add comprehensive tests
+
+## 4. Success Criteria
+
+- All tests passing
+- Code coverage > 80%
+- No critical bugs
+"""
+    
+    def _generate_task_description(
+        self, strategy: str, prd: str, generation: int
+    ) -> str:
+        """Generate task description for developer agent."""
+        strategies = {
+            "feature_addition": f"Add a new feature from the PRD. Focus on implementing one unimplemented requirement. Generation {generation}.",
+            "bug_fix": f"Fix bugs and improve error handling. Review the code and fix any issues. Generation {generation}.",
+            "refactoring": f"Refactor code for better quality. Improve code structure and readability. Generation {generation}.",
+            "optimization": f"Optimize performance. Improve efficiency and speed. Generation {generation}.",
+            "test_improvement": f"Improve test coverage. Add more comprehensive tests. Generation {generation}."
+        }
+        
+        return strategies.get(strategy, f"Improve the project. Generation {generation}.")
+    
+    def _evaluate_project(
+        self, repo_path: Path, test_suites: List[str]
+    ) -> Tuple[float, Dict[str, Any]]:
+        """
+        Evaluate project by running tests.
+        
+        Returns:
+            Tuple of (fitness_score, test_results)
+        """
+        if not test_suites:
+            # No tests - return default fitness
+            return 0.5, {"status": "no_tests", "message": "No tests available"}
+        
+        try:
+            import subprocess
+            
+            # Try to run pytest
+            result = subprocess.run(
+                ["pytest", str(repo_path / "tests"), "-v", "--tb=short"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(repo_path)
+            )
+            
+            # Parse pytest output
+            output = result.stdout + result.stderr
+            
+            # Extract test results
+            passed = output.count(" PASSED")
+            failed = output.count(" FAILED")
+            total = passed + failed
+            
+            if total == 0:
+                fitness = 0.5
+            else:
+                fitness = passed / total
+            
+            test_results = {
+                "status": "completed",
+                "passed": passed,
+                "failed": failed,
+                "total": total,
+                "fitness": fitness,
+                "output": output[:1000]  # First 1000 chars
+            }
+            
+            return fitness, test_results
+            
+        except subprocess.TimeoutExpired:
+            return 0.0, {"status": "timeout", "message": "Tests timed out"}
+        except FileNotFoundError:
+            # pytest not available - return default
+            return 0.5, {"status": "no_pytest", "message": "pytest not installed"}
+        except Exception as e:
+            logger.error(f"Test evaluation failed: {e}")
+            return 0.0, {"status": "error", "message": str(e)}

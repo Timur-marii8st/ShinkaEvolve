@@ -1,0 +1,72 @@
+# Full Orchestration Example Configuration
+# Evo-Software-Factory with all agents enabled
+
+# Evolution settings
+num_generations: 10
+max_parallel_jobs: 2
+language: python
+
+# LLM settings
+llm_models:
+  - "anthropic/claude-sonnet-4"
+llm_kwargs:
+  temperature: 0.7
+  max_tokens: 4000
+
+# Project mode settings (Evo-Software-Factory)
+project_mode: true
+project_template_path: null  # Will create minimal template
+project_language: "python"
+project_domain: "library"  # Options: web, ml, cli, library
+
+# Enable all agents
+use_research_agent: true
+use_openhands_agent: true
+use_predator_agent: true
+
+# Agent configuration
+agent_llm_config:
+  model: "anthropic/claude-sonnet-4"
+  api_key: "${ANTHROPIC_API_KEY}"
+  base_url: null
+  use_main_llm: false  # Use separate LLM for agents
+  project_idea: "Create a Python library for data validation with type checking and custom rules"
+
+# Patch settings (not used in project mode, but kept for compatibility)
+patch_types:
+  - "diff"
+patch_type_probs:
+  - 1.0
+max_patch_resamples: 3
+max_patch_attempts: 5
+
+# Meta-learning settings
+meta_rec_interval: 5  # Update meta recommendations every 5 programs
+meta_llm_models:
+  - "anthropic/claude-sonnet-4"
+meta_max_recommendations: 5
+
+# Novelty settings
+max_novelty_attempts: 3
+code_embed_sim_threshold: 0.95
+embedding_model: "text-embedding-3-small"
+
+# Ensemble Novelty Judge (optional - use multiple LLMs for novelty assessment)
+use_ensemble_judge: false  # Set to true to enable ensemble judge
+novelty_llm_models:
+  - "anthropic/claude-sonnet-4"
+# For ensemble judge, add multiple models:
+# novelty_llm_models:
+#   - "gpt-4o-mini"
+#   - "gpt-4o"
+#   - "anthropic/claude-sonnet-4"
+# novelty_llm_weights: [0.3, 0.4, 0.3]  # Optional weights (auto-normalized)
+# novelty_voting_strategy: "weighted_average"  # Options: weighted_average, majority, unanimous, cascading
+# novelty_decision_threshold: 0.5  # Threshold for accepting novelty (0.0-1.0)
+# use_async_judges: true  # Use async queries for parallel execution (faster)
+
+# Text feedback
+use_text_feedback: true
+
+# Results directory
+results_dir: "results_full_orchestration"

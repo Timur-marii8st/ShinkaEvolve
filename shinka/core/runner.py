@@ -30,7 +30,20 @@ from shinka.edit import (
 from shinka.core.sampler import PromptSampler
 from shinka.core.summarizer import MetaSummarizer
 from shinka.core.novelty_judge import NoveltyJudge
+from shinka.core.ensemble_judge import EnsembleNoveltyJudge, VotingStrategy
 from shinka.logo import print_gradient_logo
+
+# Project mode imports (Evo-Software-Factory)
+try:
+    from shinka.agents import ResearchAgent, OpenHandsDeveloper, PredatorAgent
+    from shinka.utils import GitManager
+    AGENTS_AVAILABLE = True
+except ImportError:
+    AGENTS_AVAILABLE = False
+    logger.warning(
+        "Project mode agents not available. "
+        "Install required dependencies for project mode."
+    )
 
 FOLDER_PREFIX = "gen"
 
@@ -61,7 +74,22 @@ class EvolutionConfig:
     code_embed_sim_threshold: float = 1.0
     novelty_llm_models: Optional[List[str]] = None
     novelty_llm_kwargs: dict = field(default_factory=lambda: {})
+    novelty_llm_weights: Optional[List[float]] = None  # Weights for ensemble judges
+    novelty_voting_strategy: str = "weighted_average"  # weighted_average, majority, unanimous
+    novelty_decision_threshold: float = 0.5  # Threshold for accepting novelty
+    use_ensemble_judge: bool = False  # Use ensemble judge instead of single LLM
+    use_async_judges: bool = True  # Use async queries for parallel execution
     use_text_feedback: bool = False
+    
+    # Project mode settings (Evo-Software-Factory)
+    project_mode: bool = False  # Enable project evolution instead of single file
+    project_template_path: Optional[str] = None  # Path to initial project template
+    use_openhands_agent: bool = False  # Use OpenHands SDK for mutations
+    use_research_agent: bool = False  # Use Research Agent for PRD generation
+    use_predator_agent: bool = False  # Use Predator Agent for test generation
+    agent_llm_config: dict = field(default_factory=lambda: {})  # Config for agent LLM
+    project_language: str = "python"  # Language for project mode
+    project_domain: Optional[str] = None  # Domain for research agent (web, ml, cli, library)
 
 
 @dataclass
@@ -158,11 +186,9 @@ class EvolutionRunner:
 
         # Initialize database and scheduler
         db_config.db_path = str(db_path)
-        embedding_model_to_use = (
-            evo_config.embedding_model or "text-embedding-3-small"
-        )
+        # Pass embedding_model as-is (can be None to disable embeddings)
         self.db = ProgramDatabase(
-            config=db_config, embedding_model=embedding_model_to_use
+            config=db_config, embedding_model=evo_config.embedding_model
         )
         self.scheduler = JobScheduler(
             job_type=evo_config.job_type,
@@ -219,13 +245,91 @@ class EvolutionRunner:
             max_recommendations=evo_config.meta_max_recommendations,
         )
 
-        # Initialize NoveltyJudge for novelty assessment
-        self.novelty_judge = NoveltyJudge(
-            novelty_llm_client=self.novelty_llm,
-            language=evo_config.language,
-            similarity_threshold=evo_config.code_embed_sim_threshold,
-            max_novelty_attempts=evo_config.max_novelty_attempts,
-        )
+        # Initialize NoveltyJudge (single or ensemble)
+        if evo_config.use_ensemble_judge and evo_config.novelty_llm_models:
+            # Use ensemble judge with multiple LLMs
+            try:
+                voting_strategy = VotingStrategy(evo_config.novelty_voting_strategy)
+            except ValueError:
+                logger.warning(
+                    f"Invalid voting strategy '{evo_config.novelty_voting_strategy}', "
+                    "using weighted_average"
+                )
+                voting_strategy = VotingStrategy.WEIGHTED_AVERAGE
+            
+            self.novelty_judge = EnsembleNoveltyJudge(
+                judge_models=evo_config.novelty_llm_models,
+                judge_weights=evo_config.novelty_llm_weights,
+                voting_strategy=voting_strategy,
+                decision_threshold=evo_config.novelty_decision_threshold,
+                llm_kwargs=evo_config.novelty_llm_kwargs,
+                language=evo_config.language,
+                similarity_threshold=evo_config.code_embed_sim_threshold,
+                max_novelty_attempts=evo_config.max_novelty_attempts,
+                verbose=verbose
+            )
+            
+            if verbose:
+                logger.info(
+                    f"Initialized Ensemble Novelty Judge with "
+                    f"{len(evo_config.novelty_llm_models)} judges, "
+                    f"strategy: {voting_strategy.value}"
+                )
+        else:
+            # Use single LLM judge (backward compatible)
+            self.novelty_judge = NoveltyJudge(
+                novelty_llm_client=self.novelty_llm,
+                language=evo_config.language,
+                similarity_threshold=evo_config.code_embed_sim_threshold,
+                max_novelty_attempts=evo_config.max_novelty_attempts,
+            )
+            
+            if verbose:
+                logger.info("Initialized Single Novelty Judge")
+
+        # Initialize project mode agents (Evo-Software-Factory)
+        self.git_manager: Optional[GitManager] = None
+        self.research_agent: Optional[ResearchAgent] = None
+        self.developer_agent: Optional[OpenHandsDeveloper] = None
+        self.predator_agent: Optional[PredatorAgent] = None
+        
+        if evo_config.project_mode:
+            if not AGENTS_AVAILABLE:
+                raise ValueError(
+                    "Project mode enabled but agents not available. "
+                    "Please install required dependencies."
+                )
+            
+            logger.info("Initializing project mode agents...")
+            
+            # Initialize Git Manager
+            self.git_manager = GitManager(verbose=verbose)
+            
+            # Initialize Research Agent if enabled
+            if evo_config.use_research_agent:
+                self.research_agent = ResearchAgent(
+                    llm_client=self.llm if evo_config.agent_llm_config.get("use_main_llm") else None,
+                    verbose=verbose
+                )
+                logger.info("Research Agent initialized")
+            
+            # Initialize Developer Agent if enabled
+            if evo_config.use_openhands_agent:
+                self.developer_agent = OpenHandsDeveloper(
+                    llm_config=evo_config.agent_llm_config,
+                    verbose=verbose
+                )
+                logger.info("Developer Agent initialized")
+            
+            # Initialize Predator Agent if enabled
+            if evo_config.use_predator_agent:
+                self.predator_agent = PredatorAgent(
+                    llm_client=self.llm if evo_config.agent_llm_config.get("use_main_llm") else None,
+                    verbose=verbose
+                )
+                logger.info("Predator Agent initialized")
+            
+            logger.info("Project mode agents initialized successfully")
 
         # Initialize rich console for formatted output
         self.console = Console()
@@ -459,6 +563,12 @@ class EvolutionRunner:
 
     def _run_generation_0(self):
         """Setup and run generation 0 to initialize the database."""
+        # Check if project mode is enabled
+        if self.evo_config.project_mode:
+            self._run_generation_0_project_mode()
+            return
+        
+        # Original single-file mode
         initial_dir = f"{self.results_dir}/{FOLDER_PREFIX}_0"
         Path(initial_dir).mkdir(parents=True, exist_ok=True)
         exec_fname = f"{initial_dir}/main.{self.lang_ext}"
@@ -666,15 +776,28 @@ class EvolutionRunner:
                     archive_insp_ids = [p.id for p in archive_programs]
                     top_k_insp_ids = [p.id for p in top_k_programs]
                     parent_id = parent_program.id
-                    # Run patch (until success with max attempts)
-                    code_diff, meta_patch_data, num_applied_attempt = self.run_patch(
-                        parent_program,
-                        archive_programs,
-                        top_k_programs,
-                        current_gen,
-                        novelty_attempt=nov_attempt + 1,
-                        resample_attempt=resample + 1,
-                    )
+                    
+                    # Run patch (project mode or traditional)
+                    if self.evo_config.project_mode:
+                        # Project mode: use agent-based mutation
+                        repo_path = f"{self.results_dir}/{FOLDER_PREFIX}_{current_gen}/project"
+                        code_diff, meta_patch_data, num_applied_attempt = self._run_project_mutation(
+                            parent_program,
+                            current_gen,
+                            exec_fname,
+                            repo_path
+                        )
+                    else:
+                        # Traditional mode: patch single file
+                        code_diff, meta_patch_data, num_applied_attempt = self.run_patch(
+                            parent_program,
+                            archive_programs,
+                            top_k_programs,
+                            current_gen,
+                            novelty_attempt=nov_attempt + 1,
+                            resample_attempt=resample + 1,
+                        )
+                    
                     api_costs += meta_patch_data["api_costs"]
                     if (
                         meta_patch_data["error_attempt"] is None
@@ -695,11 +818,20 @@ class EvolutionRunner:
                 if self.novelty_judge.should_check_novelty(
                     code_embedding, current_gen, parent_program, self.db
                 ):
-                    should_accept, novelty_metadata = (
-                        self.novelty_judge.assess_novelty_with_rejection_sampling(
-                            exec_fname, code_embedding, parent_program, self.db
+                    # For ensemble judge, pass use_async parameter
+                    if isinstance(self.novelty_judge, EnsembleNoveltyJudge):
+                        should_accept, novelty_metadata = (
+                            self.novelty_judge.assess_novelty_with_rejection_sampling(
+                                exec_fname, code_embedding, parent_program, self.db,
+                                use_async=self.evo_config.use_async_judges
+                            )
                         )
-                    )
+                    else:
+                        should_accept, novelty_metadata = (
+                            self.novelty_judge.assess_novelty_with_rejection_sampling(
+                                exec_fname, code_embedding, parent_program, self.db
+                            )
+                        )
 
                     # Update costs and metadata from novelty assessment
                     novelty_cost += novelty_metadata.get("novelty_total_cost", 0.0)
@@ -822,6 +954,29 @@ class EvolutionRunner:
         private_metrics = metrics_val.get("private", {})
         text_feedback = metrics_val.get("text_feedback", "")
 
+        # Project mode: extract git info from metadata
+        repo_path = None
+        git_branch = None
+        git_commit = None
+        artifacts = {}
+        
+        if self.evo_config.project_mode and job.meta_patch_data:
+            git_commit = job.meta_patch_data.get("git_commit")
+            git_branch = job.meta_patch_data.get("git_branch")
+            repo_path = f"{self.results_dir}/{FOLDER_PREFIX}_{job.generation}/project"
+            
+            # Get parent artifacts
+            if job.parent_id:
+                parent = self.db.get(job.parent_id)
+                if parent and parent.artifacts:
+                    artifacts = parent.artifacts.copy()
+            
+            # Update artifacts with new info
+            if "dev_log" in job.meta_patch_data:
+                artifacts["dev_log"] = job.meta_patch_data["dev_log"]
+            if "modified_files" in job.meta_patch_data:
+                artifacts["modified_files"] = job.meta_patch_data["modified_files"]
+
         # Add the program to the database
         db_program = Program(
             id=str(uuid.uuid4()),
@@ -838,6 +993,11 @@ class EvolutionRunner:
             public_metrics=public_metrics,
             private_metrics=private_metrics,
             text_feedback=text_feedback,
+            # Project mode fields
+            repo_path=repo_path,
+            git_branch=git_branch,
+            git_commit=git_commit,
+            artifacts=artifacts if artifacts else None,
             metadata={
                 "compute_time": rtime,
                 **(job.meta_patch_data or {}),
@@ -1298,3 +1458,425 @@ class EvolutionRunner:
                 )
             else:
                 logger.info("No previous meta memory state found - starting fresh")
+
+    # ========================================================================
+    # PROJECT MODE METHODS (Evo-Software-Factory)
+    # ========================================================================
+
+    def _run_generation_0_project_mode(self):
+        """
+        Initialize generation 0 in project mode.
+        
+        Workflow:
+        1. Research Agent generates PRD (if enabled)
+        2. Copy or create project template
+        3. Initialize git repository
+        4. Developer Agent implements initial version (if enabled)
+        5. Predator Agent generates tests (if enabled)
+        6. Run evaluation
+        7. Store in database
+        """
+        logger.info("=" * 80)
+        logger.info("PROJECT MODE: Initializing Generation 0")
+        logger.info("=" * 80)
+        
+        initial_dir = f"{self.results_dir}/{FOLDER_PREFIX}_0"
+        Path(initial_dir).mkdir(parents=True, exist_ok=True)
+        repo_path = f"{initial_dir}/project"
+        results_dir = f"{initial_dir}/results"
+        Path(results_dir).mkdir(parents=True, exist_ok=True)
+        
+        api_costs = 0.0
+        artifacts = {}
+        
+        # Step 1: Research Agent - Generate PRD
+        prd_content = None
+        if self.evo_config.use_research_agent and self.research_agent:
+            logger.info("Step 1: Generating PRD with Research Agent...")
+            
+            # Get project idea from config or use default
+            project_idea = self.evo_config.agent_llm_config.get(
+                "project_idea",
+                "Create a software project"
+            )
+            
+            research_result = self.research_agent.research_project(
+                project_idea=project_idea,
+                target_language=self.evo_config.project_language,
+                domain=self.evo_config.project_domain
+            )
+            
+            if research_result.success:
+                prd_content = research_result.prd
+                artifacts["prd"] = prd_content
+                artifacts["competitors"] = research_result.competitors
+                artifacts["tech_stack"] = research_result.tech_stack
+                
+                # Save PRD to file
+                prd_path = Path(initial_dir) / "PRD.md"
+                prd_path.write_text(prd_content, encoding="utf-8")
+                logger.info(f"PRD generated and saved to {prd_path}")
+            else:
+                logger.warning(f"PRD generation failed: {research_result.error_message}")
+                prd_content = "# Project Requirements\n\nImplement core functionality."
+        
+        # Step 2: Setup project template
+        logger.info("Step 2: Setting up project template...")
+        if self.evo_config.project_template_path:
+            # Copy existing template
+            logger.info(f"Copying template from {self.evo_config.project_template_path}")
+            shutil.copytree(self.evo_config.project_template_path, repo_path)
+        else:
+            # Create minimal template
+            logger.info("Creating minimal project template...")
+            Path(repo_path).mkdir(parents=True, exist_ok=True)
+            
+            # Create basic structure
+            if self.evo_config.project_language == "python":
+                (Path(repo_path) / "main.py").write_text(
+                    "# Main implementation\n\ndef main():\n    pass\n\nif __name__ == '__main__':\n    main()\n",
+                    encoding="utf-8"
+                )
+                (Path(repo_path) / "README.md").write_text(
+                    "# Project\n\nGeneration 0 - Initial implementation\n",
+                    encoding="utf-8"
+                )
+        
+        # Step 3: Initialize git repository
+        logger.info("Step 3: Initializing git repository...")
+        self.git_manager.init_repository(repo_path)
+        
+        # Initial commit
+        initial_commit = self.git_manager.commit_changes(
+            repo_path,
+            message="Generation 0: Initial project setup",
+            allow_empty=True
+        )
+        logger.info(f"Initial commit: {initial_commit}")
+        
+        # Step 4: Developer Agent - Implement features
+        if self.evo_config.use_openhands_agent and self.developer_agent:
+            logger.info("Step 4: Implementing features with Developer Agent...")
+            
+            task_description = "Implement the initial version of the project"
+            if prd_content:
+                task_description += f" based on the PRD:\n\n{prd_content[:500]}..."
+            
+            dev_result = self.developer_agent.execute(
+                repo_path=repo_path,
+                task_description=task_description,
+                context=prd_content
+            )
+            
+            if dev_result.success:
+                logger.info(f"Developer Agent completed. Modified {len(dev_result.modified_files)} files")
+                artifacts["dev_log"] = dev_result.conversation_log
+                artifacts["modified_files"] = dev_result.modified_files
+                
+                # Commit changes
+                dev_commit = self.git_manager.commit_changes(
+                    repo_path,
+                    message="Generation 0: Initial implementation by Developer Agent"
+                )
+                logger.info(f"Development commit: {dev_commit}")
+                api_costs += dev_result.api_cost
+            else:
+                logger.warning(f"Developer Agent failed: {dev_result.error_message}")
+        
+        # Step 5: Predator Agent - Generate tests
+        test_suites = []
+        if self.evo_config.use_predator_agent and self.predator_agent and prd_content:
+            logger.info("Step 5: Generating adversarial tests with Predator Agent...")
+            
+            test_result = self.predator_agent.generate_tests(
+                prd=prd_content,
+                target_language=self.evo_config.project_language,
+                test_types=["unit"],
+                coverage_target=0.8
+            )
+            
+            if test_result.success:
+                logger.info(f"Generated {test_result.total_tests} tests in {len(test_result.test_suites)} suites")
+                test_suites = test_result.test_suites
+                artifacts["test_suites"] = [
+                    {
+                        "name": suite.name,
+                        "type": suite.test_type,
+                        "framework": suite.framework,
+                        "test_count": self.predator_agent._count_tests_in_suite(suite)
+                    }
+                    for suite in test_suites
+                ]
+                
+                # Save test suites
+                tests_dir = Path(repo_path) / "tests"
+                for suite in test_suites:
+                    self.predator_agent.save_test_suite(suite, str(tests_dir))
+                
+                # Commit tests
+                test_commit = self.git_manager.commit_changes(
+                    repo_path,
+                    message="Generation 0: Add adversarial tests from Predator Agent"
+                )
+                logger.info(f"Tests commit: {test_commit}")
+            else:
+                logger.warning(f"Test generation failed: {test_result.error_message}")
+        
+        # Step 6: Run evaluation
+        logger.info("Step 6: Running evaluation...")
+        
+        # For project mode, we need to run the evaluation script
+        # This depends on the project structure
+        exec_fname = self._find_main_file(repo_path)
+        results, rtime = self.scheduler.run(exec_fname, results_dir)
+        
+        # Step 7: Store in database
+        logger.info("Step 7: Storing results in database...")
+        
+        # Get code embedding (use main file or concatenate key files)
+        code_embedding, e_cost = self.get_code_embedding(exec_fname)
+        api_costs += e_cost
+        
+        # Read evaluated code
+        try:
+            evaluated_code = Path(exec_fname).read_text(encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"Could not read code: {e}")
+            evaluated_code = ""
+        
+        # Extract results
+        correct_val = False
+        metrics_val = {}
+        stdout_log = ""
+        stderr_log = ""
+        if results:
+            correct_val = results.get("correct", {}).get("correct", False)
+            metrics_val = results.get("metrics", {})
+            stdout_log = results.get("stdout_log", "")
+            stderr_log = results.get("stderr_log", "")
+        
+        combined_score = metrics_val.get("combined_score", 0.0)
+        public_metrics = metrics_val.get("public", {})
+        private_metrics = metrics_val.get("private", {})
+        text_feedback = metrics_val.get("text_feedback", "")
+        
+        # Get current commit
+        current_commit = self.git_manager.get_current_commit(repo_path)
+        
+        # Create program entry
+        db_program = Program(
+            id=str(uuid.uuid4()),
+            code=evaluated_code,
+            language=self.evo_config.project_language,
+            parent_id=None,
+            generation=0,
+            archive_inspiration_ids=[],
+            top_k_inspiration_ids=[],
+            code_diff=None,
+            embedding=code_embedding,
+            correct=correct_val,
+            combined_score=combined_score,
+            public_metrics=public_metrics,
+            private_metrics=private_metrics,
+            text_feedback=text_feedback,
+            # Project mode fields
+            repo_path=repo_path,
+            git_branch="main",
+            git_commit=current_commit,
+            artifacts=artifacts,
+            metadata={
+                "compute_time": rtime,
+                "api_costs": api_costs,
+                "embed_cost": e_cost,
+                "novelty_cost": 0.0,
+                "patch_type": "init_project",
+                "patch_name": "initial_project",
+                "patch_description": "Initial project setup with agents",
+                "stdout_log": stdout_log,
+                "stderr_log": stderr_log,
+                "project_mode": True,
+                "test_count": sum(len(suite.test_code.split("def test_")) - 1 for suite in test_suites) if test_suites else 0
+            },
+        )
+        
+        self.db.add(db_program, verbose=True)
+        if self.llm_selection is not None:
+            self.llm_selection.set_baseline_score(
+                db_program.combined_score if correct_val else 0.0,
+            )
+        self.db.save()
+        self._update_best_solution()
+        
+        # Add to meta memory
+        self.meta_summarizer.add_evaluated_program(db_program)
+        
+        # Check meta update
+        if self.meta_summarizer.should_update_meta(self.evo_config.meta_rec_interval):
+            logger.info("Updating meta memory...")
+            best_program = self.db.get_best_program()
+            updated_recs, meta_cost = self.meta_summarizer.update_meta_memory(best_program)
+            if updated_recs:
+                self.meta_summarizer.write_meta_output(str(self.results_dir))
+                if meta_cost > 0:
+                    logger.info(f"Meta cost: ${meta_cost:.4f}")
+        
+        self._save_meta_memory()
+        
+        logger.info("=" * 80)
+        logger.info("PROJECT MODE: Generation 0 completed successfully")
+        logger.info(f"Repository: {repo_path}")
+        logger.info(f"Commit: {current_commit}")
+        logger.info(f"Score: {combined_score:.4f}")
+        logger.info("=" * 80)
+
+    def _find_main_file(self, repo_path: str) -> str:
+        """Find the main executable file in the project."""
+        repo = Path(repo_path)
+        
+        # Common main file names by language
+        main_files = {
+            "python": ["main.py", "app.py", "__main__.py", "run.py"],
+            "javascript": ["index.js", "main.js", "app.js"],
+            "typescript": ["index.ts", "main.ts", "app.ts"],
+        }
+        
+        candidates = main_files.get(self.evo_config.project_language, ["main.py"])
+        
+        for candidate in candidates:
+            main_file = repo / candidate
+            if main_file.exists():
+                return str(main_file)
+        
+        # Fallback: find any file with the right extension
+        extensions = {
+            "python": ".py",
+            "javascript": ".js",
+            "typescript": ".ts",
+        }
+        ext = extensions.get(self.evo_config.project_language, ".py")
+        
+        for file in repo.rglob(f"*{ext}"):
+            if not file.name.startswith("test_") and not file.name.startswith("__"):
+                return str(file)
+        
+        raise ValueError(f"Could not find main file in {repo_path}")
+
+    def _run_project_mutation(
+        self,
+        parent_program: Program,
+        generation: int,
+        exec_fname: str,
+        repo_path: str
+    ) -> tuple[Optional[str], dict, int]:
+        """
+        Run mutation for project mode.
+        
+        Instead of patching a single file, this:
+        1. Checks out parent's git commit
+        2. Uses Developer Agent to implement changes
+        3. Commits changes
+        4. Returns diff and metadata
+        """
+        logger.info(f"PROJECT MODE: Running mutation for generation {generation}")
+        
+        api_costs = 0.0
+        
+        # Step 1: Checkout parent commit
+        if parent_program.git_commit:
+            logger.info(f"Checking out parent commit: {parent_program.git_commit}")
+            self.git_manager.checkout_commit(repo_path, parent_program.git_commit)
+        
+        # Step 2: Create new branch for this generation
+        branch_name = f"gen_{generation}"
+        self.git_manager.create_branch(repo_path, branch_name, parent_program.git_commit)
+        logger.info(f"Created branch: {branch_name}")
+        
+        # Step 3: Use Developer Agent to implement changes
+        if self.developer_agent:
+            # Get PRD from parent artifacts
+            prd_content = parent_program.artifacts.get("prd", "") if parent_program.artifacts else ""
+            
+            # Generate mutation task
+            task_description = self._generate_mutation_task(parent_program, prd_content)
+            
+            logger.info("Executing Developer Agent for mutation...")
+            dev_result = self.developer_agent.execute(
+                repo_path=repo_path,
+                task_description=task_description,
+                context=prd_content
+            )
+            
+            if dev_result.success:
+                logger.info(f"Developer Agent completed. Modified {len(dev_result.modified_files)} files")
+                api_costs += dev_result.api_cost
+                
+                # Commit changes
+                commit_hash = self.git_manager.commit_changes(
+                    repo_path,
+                    message=f"Generation {generation}: {task_description[:100]}"
+                )
+                logger.info(f"Mutation commit: {commit_hash}")
+                
+                # Get diff
+                code_diff = self.git_manager.get_diff(
+                    repo_path,
+                    parent_program.git_commit,
+                    commit_hash
+                )
+                
+                meta_data = {
+                    "patch_type": "agent_mutation",
+                    "api_costs": api_costs,
+                    "num_applied": len(dev_result.modified_files),
+                    "patch_name": "agent_mutation",
+                    "patch_description": task_description,
+                    "error_attempt": None,
+                    "modified_files": dev_result.modified_files,
+                    "dev_log": dev_result.conversation_log,
+                    "git_commit": commit_hash,
+                    "git_branch": branch_name,
+                }
+                
+                return code_diff, meta_data, len(dev_result.modified_files)
+            else:
+                logger.warning(f"Developer Agent failed: {dev_result.error_message}")
+                meta_data = {
+                    "patch_type": "agent_mutation",
+                    "api_costs": api_costs,
+                    "num_applied": 0,
+                    "error_attempt": dev_result.error_message,
+                }
+                return None, meta_data, 0
+        else:
+            # Fallback: use traditional patching
+            logger.warning("Developer Agent not available, using traditional patching")
+            return self.run_patch(
+                parent_program,
+                [],
+                [],
+                generation
+            )
+
+    def _generate_mutation_task(self, parent_program: Program, prd_content: str) -> str:
+        """Generate a task description for mutation."""
+        # Get parent's feedback
+        feedback = parent_program.text_feedback or ""
+        
+        # Get parent's score
+        score = parent_program.combined_score
+        
+        # Generate task based on feedback and score
+        if score < 0.5:
+            task = "Fix critical bugs and improve core functionality"
+        elif score < 0.8:
+            task = "Optimize performance and handle edge cases"
+        else:
+            task = "Add new features and improve code quality"
+        
+        if feedback:
+            task += f"\n\nFeedback from previous generation:\n{feedback}"
+        
+        if prd_content:
+            task += f"\n\nEnsure implementation follows PRD requirements."
+        
+        return task

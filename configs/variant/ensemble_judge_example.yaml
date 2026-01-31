@@ -1,0 +1,68 @@
+# Example configuration for Ensemble Novelty Judge
+# Multiple LLM judges vote on novelty with different strategies
+
+# Basic evolution settings
+num_generations: 20
+max_parallel_jobs: 4
+language: python
+
+# Ensemble Novelty Judge Configuration
+use_ensemble_judge: true  # Enable ensemble judge
+use_async_judges: true    # Use async for parallel queries (faster!)
+
+# Multiple judges with different capabilities
+novelty_llm_models:
+  - "gpt-4o-mini"           # Fast, cheap, good baseline
+  - "claude-3-5-sonnet"     # Smart, expensive, high quality
+  - "gpt-4o"                # Balanced, reliable
+
+# Weights for each judge (optional, defaults to equal weights)
+# Higher weight = more influence on final decision
+novelty_llm_weights:
+  - 0.3  # gpt-4o-mini: 30% weight (cheap but less reliable)
+  - 0.5  # claude-3-5-sonnet: 50% weight (most reliable)
+  - 0.2  # gpt-4o: 20% weight (good tie-breaker)
+
+# Voting strategy options:
+# - "weighted_average": Weighted average of scores (default, recommended)
+# - "majority": Simple majority vote (>50% must agree)
+# - "unanimous": All judges must agree (very strict)
+# - "cascading": Cheap models first, expensive if uncertain (TODO)
+novelty_voting_strategy: "weighted_average"
+
+# Decision threshold (0.0 to 1.0)
+# For weighted_average: score > threshold means NOVEL
+# For majority: >50% is always used
+novelty_decision_threshold: 0.5
+
+# Standard novelty settings
+max_novelty_attempts: 3
+code_embed_sim_threshold: 0.95
+
+# LLM parameters for all judges
+novelty_llm_kwargs:
+  temperature: 0.3  # Lower temperature for more consistent judgments
+  max_tokens: 500
+
+# Example 1: Strict unanimous voting
+# All judges must agree for novelty
+# novelty_voting_strategy: "unanimous"
+# novelty_llm_models: ["gpt-4o", "claude-3-5-sonnet", "gpt-4o-mini"]
+
+# Example 2: Simple majority
+# More than half must vote NOVEL
+# novelty_voting_strategy: "majority"
+# novelty_llm_models: ["gpt-4o-mini", "gpt-4o-mini", "claude-3-5-sonnet"]
+
+# Example 3: Cost-optimized weighted
+# Use cheap model with low weight, expensive with high weight
+# novelty_llm_models: ["gpt-4o-mini", "claude-3-5-sonnet"]
+# novelty_llm_weights: [0.2, 0.8]
+
+# Example 4: Diverse panel
+# Mix of different model families for robustness
+# novelty_llm_models:
+#   - "gpt-4o"
+#   - "claude-3-5-sonnet"
+#   - "gemini-1.5-pro"
+# novelty_llm_weights: [0.33, 0.34, 0.33]  # Equal weights

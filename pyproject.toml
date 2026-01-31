@@ -46,6 +46,13 @@ dependencies = [
     "markdown",
     "aiofiles",
     "google-generativeai",
+    "duckduckgo-search>=5.0.0",  # Free search for Research Agent
+    "openhands-sdk",
+]
+
+[project.optional-dependencies]
+search = [
+    "tavily-python",  # Premium search API (optional)
 ]
 
 [tool.setuptools]

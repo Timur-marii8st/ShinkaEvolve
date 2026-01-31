@@ -1,0 +1,18 @@
+{
+    "combined_score": -5.18181818181818,
+    "public": {
+        "schedule": "Task Schedule:\n  Task 0: [0.0 - 5.0] (duration: 5, resources: 1)\n  Task 1: [0.0 - 3.0] (duration: 3, resources: 1)\n  Task 4: [3.0 - 5.0] (duration: 2, resources: 1) (deps: [1])\n  Task 3: [5.0 - 11.0] (duration: 6, resources: 1) (deps: [0, 1])\n  Task 2: [5.0 - 9.0] (duration: 4, resources: 2) (deps: [0])\n  Task 5: [9.0 - 14.0] (duration: 5, resources: 1) (deps: [2])\n  Task 7: [11.0 - 15.0] (duration: 4, resources: 1) (deps: [3])\n  Task 6: [14.0 - 17.0] (duration: 3, resources: 2) (deps: [3, 4])\n  Task 8: [17.0 - 19.0] (duration: 2, resources: 1) (deps: [5, 6])\n  Task 9: [19.0 - 22.0] (duration: 3, resources: 1) (deps: [7, 8])\n",
+        "num_tasks": 10,
+        "efficiency": 1.6818,
+        "avg_waiting_time": 0.38
+    },
+    "private": {
+        "makespan": 22.0,
+        "total_duration": 37
+    },
+    "execution_time_mean": 0.00010309997014701366,
+    "execution_time_std": 0.0,
+    "num_valid_runs": 1,
+    "num_invalid_runs": 0,
+    "all_validation_errors": []
+}

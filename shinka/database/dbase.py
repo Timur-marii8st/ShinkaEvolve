@@ -149,6 +149,12 @@ class Program:
     timestamp: float = field(default_factory=time.time)
     code_diff: Optional[str] = None
 
+    # Project mode fields (for Evo-Software-Factory)
+    repo_path: Optional[str] = None  # Path to project repository
+    git_branch: Optional[str] = None  # Git branch name for this individual
+    git_commit: Optional[str] = None  # Git commit hash
+    artifacts: Dict[str, Any] = field(default_factory=dict)  # PRD, test plans, logs
+
     # Performance metrics
     combined_score: float = 0.0
     public_metrics: Dict[str, Any] = field(default_factory=dict)
@@ -261,9 +267,9 @@ class ProgramDatabase:
         self.conn: Optional[sqlite3.Connection] = None
         self.cursor: Optional[sqlite3.Cursor] = None
         self.read_only = read_only
-        # Only create embedding client if not in read-only mode
+        # Only create embedding client if not in read-only mode and model is specified
         # (e.g., WebUI doesn't need it for visualization)
-        if not read_only:
+        if not read_only and embedding_model is not None:
             self.embedding_client = EmbeddingClient(model_name=embedding_model)
         else:
             self.embedding_client = None
@@ -377,7 +383,12 @@ class ProgramDatabase:
                 children_count INTEGER NOT NULL DEFAULT 0,
                 metadata TEXT,      -- JSON serialized Dict[str, Any]
                 migration_history TEXT, -- JSON of migration events
-                island_idx INTEGER  -- Add island_idx to the schema
+                island_idx INTEGER,  -- Add island_idx to the schema
+                -- Project mode fields (Evo-Software-Factory)
+                repo_path TEXT,     -- Path to project repository
+                git_branch TEXT,    -- Git branch name for this individual
+                git_commit TEXT,    -- Git commit hash
+                artifacts TEXT      -- JSON serialized Dict[str, Any] for PRD, tests, logs
             )
             """
         )
@@ -443,6 +454,39 @@ class ProgramDatabase:
                 logger.info("Successfully added text_feedback column")
         except sqlite3.Error as e:
             logger.error(f"Error during text_feedback migration: {e}")
+            # Don't raise - this is not critical for existing functionality
+
+        # Migration 2: Add project mode fields (Evo-Software-Factory)
+        try:
+            self.cursor.execute("PRAGMA table_info(programs)")
+            columns = [row[1] for row in self.cursor.fetchall()]
+
+            migrations_needed = []
+            if "repo_path" not in columns:
+                migrations_needed.append(
+                    "ALTER TABLE programs ADD COLUMN repo_path TEXT DEFAULT NULL"
+                )
+            if "git_branch" not in columns:
+                migrations_needed.append(
+                    "ALTER TABLE programs ADD COLUMN git_branch TEXT DEFAULT NULL"
+                )
+            if "git_commit" not in columns:
+                migrations_needed.append(
+                    "ALTER TABLE programs ADD COLUMN git_commit TEXT DEFAULT NULL"
+                )
+            if "artifacts" not in columns:
+                migrations_needed.append(
+                    "ALTER TABLE programs ADD COLUMN artifacts TEXT DEFAULT '{}'"
+                )
+
+            if migrations_needed:
+                logger.info("Adding project mode fields to programs table")
+                for migration in migrations_needed:
+                    self.cursor.execute(migration)
+                self.conn.commit()
+                logger.info("Successfully added project mode fields")
+        except sqlite3.Error as e:
+            logger.error(f"Error during project mode migration: {e}")
             # Don't raise - this is not critical for existing functionality
 
     @db_retry()
@@ -590,9 +634,10 @@ class ProgramDatabase:
                     combined_score, public_metrics, private_metrics,
                     text_feedback, complexity, embedding, embedding_pca_2d,
                     embedding_pca_3d, embedding_cluster_id, correct,
-                    children_count, metadata, island_idx, migration_history)
+                    children_count, metadata, island_idx, migration_history,
+                    repo_path, git_branch, git_commit, artifacts)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           ?, ?, ?, ?, ?, ?)
+                           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     program.id,
@@ -618,6 +663,10 @@ class ProgramDatabase:
                     metadata_json,
                     program.island_idx,
                     migration_history_json,
+                    program.repo_path,
+                    program.git_branch,
+                    program.git_commit,
+                    json.dumps(program.artifacts or {}),
                 ),
             )
 
@@ -797,6 +846,20 @@ class ProgramDatabase:
                 program_data["migration_history"] = []
         else:
             program_data["migration_history"] = []
+
+        # Handle artifacts (project mode)
+        artifacts_text = program_data.get("artifacts")
+        if artifacts_text:
+            try:
+                program_data["artifacts"] = json.loads(artifacts_text)
+            except json.JSONDecodeError:
+                logger.warning(
+                    f"Could not decode artifacts for program "
+                    f"{program_data.get('id')}. Defaulting to empty dict."
+                )
+                program_data["artifacts"] = {}
+        else:
+            program_data["artifacts"] = {}
 
         # Handle archive status
         program_data["in_archive"] = bool(program_data.get("in_archive", 0))
@@ -1720,6 +1783,9 @@ class ProgramDatabase:
     def _recompute_embeddings_and_clusters(self, num_clusters: int = 4):
         if self.read_only:
             return
+        # Skip if embedding client is not available
+        if self.embedding_client is None:
+            return
         if not self.cursor or not self.conn:
             raise ConnectionError("DB not connected.")
 
@@ -1796,6 +1862,9 @@ class ProgramDatabase:
         Thread-safe version of embedding recomputation. Creates its own DB connection.
         """
         if self.read_only:
+            return
+        # Skip if embedding client is not available
+        if self.embedding_client is None:
             return
 
         conn = None

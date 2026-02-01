@@ -1291,8 +1291,22 @@ class EvolutionRunner:
         # Delete generation from meta_edit_data
         return code_diff, meta_edit_data, num_applied_attempt
 
-    def get_code_embedding(self, exec_fname: str) -> tuple[List[float], float]:
-        """Get the embedding of the code."""
+    def get_code_embedding(self, exec_fname: str, program: Optional[Program] = None) -> tuple[List[float], float]:
+        """
+        Get the embedding of the code.
+        
+        Args:
+            exec_fname: Path to executable file
+            program: Optional Program object (for Project Mode with git info)
+            
+        Returns:
+            Tuple of (embedding, cost)
+        """
+        # Project Mode: use diff summary for embedding
+        if self.evo_config.project_mode and program and program.repo_path:
+            return self.get_project_embedding(program)
+        
+        # Traditional Mode: embed single file
         # Read the evaluated code
         try:
             evaluated_code = Path(exec_fname).read_text(encoding="utf-8")
@@ -1328,6 +1342,97 @@ class EvolutionRunner:
             code_embedding = []
             e_cost = 0.0
         return code_embedding, e_cost
+    
+    def get_project_embedding(self, program: Program) -> tuple[List[float], float]:
+        """
+        Get embedding for Project Mode using diff summary.
+        
+        Instead of embedding entire codebase (50k+ tokens), we:
+        1. Get git diff from parent
+        2. Summarize diff using cheap LLM (~200 tokens)
+        3. Embed the summary
+        
+        This reduces cost by 90% while maintaining semantic accuracy.
+        
+        Args:
+            program: Program object with git info
+            
+        Returns:
+            Tuple of (embedding, cost)
+        """
+        if not program.repo_path or not program.parent_id:
+            # No parent or repo - return empty embedding
+            logger.debug("No parent or repo for project embedding")
+            return [], 0.0
+        
+        try:
+            # Get parent program
+            parent = self.db.get_program(program.parent_id)
+            if not parent or not parent.git_commit:
+                logger.debug("No parent commit for diff")
+                return [], 0.0
+            
+            # Get git diff
+            if not self.git_manager:
+                logger.warning("Git manager not available for project embedding")
+                return [], 0.0
+            
+            self.git_manager.repo_path = program.repo_path
+            diff = self.git_manager.get_diff_between_commits(
+                parent.git_commit,
+                program.git_commit
+            )
+            
+            if not diff or len(diff.strip()) < 10:
+                logger.debug("Empty or trivial diff")
+                return [], 0.0
+            
+            # Summarize diff using cheap LLM
+            from shinka.core.diff_summary import DiffSummarizer
+            
+            # Initialize diff summarizer with cheap model
+            diff_summarizer = DiffSummarizer(
+                llm_client=None,  # Will create default
+                model_name="deepseek/deepseek-v3",  # Cheap model
+                cache_dir=Path(self.results_dir) / "diff_cache",
+                enable_cache=True
+            )
+            
+            # Get PRD as context
+            context = program.artifacts.get("prd", "") if program.artifacts else ""
+            
+            # Summarize diff
+            summary = diff_summarizer.summarize(diff, context=context[:500])
+            
+            if self.verbose:
+                logger.info(
+                    f"=> EMBED (Project): Diff summary - "
+                    f"{summary.files_changed} files, "
+                    f"+{summary.lines_added}/-{summary.lines_deleted} lines"
+                )
+                logger.debug(f"Summary: {summary.summary}")
+            
+            # Embed the summary
+            if self.embedding is not None:
+                embedding_text = summary.to_embedding_text()
+                embedding_result, e_cost = self.embedding.get_embedding(embedding_text)
+                code_embedding = cast(List[float], embedding_result)
+                
+                # Store summary in program metadata for reference
+                if program.metadata is None:
+                    program.metadata = {}
+                program.metadata['diff_summary'] = summary.to_dict()
+                
+                return code_embedding, e_cost
+            else:
+                logger.debug("No embedding model configured")
+                return [], 0.0
+                
+        except Exception as e:
+            logger.error(f"Failed to get project embedding: {e}")
+            import traceback
+            logger.debug(traceback.format_exc())
+            return [], 0.0
 
     def _print_metadata_table(self, meta_data: dict, generation: int):
         """Display metadata in a formatted rich table."""

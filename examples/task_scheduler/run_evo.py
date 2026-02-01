@@ -85,13 +85,16 @@ evo_config = EvolutionConfig(
     
     # LLM models for code generation
     llm_models=[
-        "gpt-4o",
-        "gpt-4o-mini",
-        "anthropic/claude-sonnet-4",
+        "deepseek/deepseek-v3.2",
+        "anthropic/claude-sonnet-4.5",
+        "moonshotai/kimi-k2.5",
+        "minimax/minimax-m2.1",
+        "z-ai/glm-4.7",
+        "google/gemini-3-flash-preview"
     ],
     llm_kwargs=dict(
-        temperature=0.7,
-        max_tokens=8000,
+        temperature=0.5,
+        max_tokens=10000,
     ),
     
     # Dynamic model selection

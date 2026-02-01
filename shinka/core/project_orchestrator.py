@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from shinka.database import Program
 from shinka.agents import ResearchAgent, OpenHandsDeveloper, PredatorAgent
 from shinka.utils import GitManager
+from shinka.core.fitness import FitnessCalculator, FitnessWeights
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class ProjectOrchestrator:
         developer_agent: Optional[OpenHandsDeveloper] = None,
         predator_agent: Optional[PredatorAgent] = None,
         results_dir: str = "./results",
+        fitness_weights: Optional[FitnessWeights] = None,
         verbose: bool = True
     ):
         """Initialize the orchestrator."""
@@ -62,6 +64,9 @@ class ProjectOrchestrator:
         self.predator_agent = predator_agent
         self.results_dir = Path(results_dir)
         self.verbose = verbose
+        
+        # Initialize fitness calculator with custom weights
+        self.fitness_calculator = FitnessCalculator(weights=fitness_weights)
         
         if self.verbose:
             logger.info("Project Orchestrator initialized")
@@ -292,7 +297,11 @@ class ProjectOrchestrator:
                     generation_log.append(f"Test generation failed: {test_result.error_message}")
             
             # Step 6: Run tests and calculate fitness
-            fitness, test_results = self._evaluate_project(new_repo, test_suites)
+            # Get parent test results for improvement calculation
+            parent_test_results = parent_program.artifacts.get("test_results")
+            fitness, test_results = self._evaluate_project(
+                new_repo, test_suites, parent_test_results=parent_test_results
+            )
             generation_log.append(f"Fitness: {fitness:.3f}")
             
             # Step 7: Create new program
@@ -381,24 +390,50 @@ class ProjectOrchestrator:
         return strategies.get(strategy, f"Improve the project. Generation {generation}.")
     
     def _evaluate_project(
-        self, repo_path: Path, test_suites: List[str]
+        self,
+        repo_path: Path,
+        test_suites: List[str],
+        parent_test_results: Optional[Dict[str, Any]] = None
     ) -> Tuple[float, Dict[str, Any]]:
         """
-        Evaluate project by running tests.
+        Evaluate project using multi-component fitness.
         
+        Args:
+            repo_path: Path to project repository
+            test_suites: List of test suite paths
+            parent_test_results: Parent's test results for improvement calculation
+            
         Returns:
-            Tuple of (fitness_score, test_results)
+            Tuple of (fitness_score, test_results_with_components)
         """
         if not test_suites:
-            # No tests - return default fitness
-            return 0.5, {"status": "no_tests", "message": "No tests available"}
+            # No tests - return neutral fitness
+            test_results = {"status": "no_tests", "message": "No tests available"}
+            fitness, components = self.fitness_calculator.calculate(
+                test_results={'passed': 0, 'total': 0},
+                parent_test_results=parent_test_results
+            )
+            test_results['fitness'] = fitness
+            test_results['fitness_components'] = components.to_dict()
+            return fitness, test_results
         
         try:
             import subprocess
             
-            # Try to run pytest
+            # Try to run pytest with coverage if available
+            pytest_cmd = ["pytest", str(repo_path / "tests"), "-v", "--tb=short"]
+            
+            # Try to add coverage
+            try:
+                import pytest_cov
+                pytest_cmd.extend(["--cov", str(repo_path), "--cov-report=json"])
+                coverage_enabled = True
+            except ImportError:
+                coverage_enabled = False
+                logger.debug("pytest-cov not available, skipping coverage")
+            
             result = subprocess.run(
-                ["pytest", str(repo_path / "tests"), "-v", "--tb=short"],
+                pytest_cmd,
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -411,29 +446,147 @@ class ProjectOrchestrator:
             # Extract test results
             passed = output.count(" PASSED")
             failed = output.count(" FAILED")
-            total = passed + failed
-            
-            if total == 0:
-                fitness = 0.5
-            else:
-                fitness = passed / total
+            errors = output.count(" ERROR")
+            skipped = output.count(" SKIPPED")
+            total = passed + failed + errors
             
             test_results = {
                 "status": "completed",
                 "passed": passed,
                 "failed": failed,
+                "errors": errors,
+                "skipped": skipped,
                 "total": total,
-                "fitness": fitness,
                 "output": output[:1000]  # First 1000 chars
             }
+            
+            # Parse coverage if available
+            coverage_data = None
+            if coverage_enabled:
+                coverage_file = repo_path / "coverage.json"
+                if coverage_file.exists():
+                    try:
+                        import json
+                        with open(coverage_file) as f:
+                            cov_json = json.load(f)
+                        
+                        # Extract coverage percentages
+                        totals = cov_json.get('totals', {})
+                        line_coverage = totals.get('percent_covered', 0.0) / 100.0
+                        
+                        coverage_data = {
+                            'line_coverage': line_coverage,
+                            'branch_coverage': line_coverage  # Simplified
+                        }
+                    except Exception as e:
+                        logger.warning(f"Failed to parse coverage: {e}")
+            
+            # Get code metrics (syntax check)
+            code_metrics = self._analyze_code_quality(repo_path)
+            
+            # Calculate multi-component fitness
+            fitness, components = self.fitness_calculator.calculate(
+                test_results=test_results,
+                parent_test_results=parent_test_results,
+                code_metrics=code_metrics,
+                coverage_data=coverage_data
+            )
+            
+            # Add fitness components to results
+            test_results['fitness'] = fitness
+            test_results['fitness_components'] = components.to_dict()
+            
+            if self.verbose:
+                logger.info(f"Fitness: {fitness:.3f} (tests: {passed}/{total}, coverage: {coverage_data.get('line_coverage', 0.0):.1%})")
             
             return fitness, test_results
             
         except subprocess.TimeoutExpired:
-            return 0.0, {"status": "timeout", "message": "Tests timed out"}
+            test_results = {"status": "timeout", "message": "Tests timed out"}
+            fitness, components = self.fitness_calculator.calculate(
+                test_results={'passed': 0, 'total': 1},  # Treat as failure
+                parent_test_results=parent_test_results
+            )
+            test_results['fitness'] = fitness
+            test_results['fitness_components'] = components.to_dict()
+            return fitness, test_results
+            
         except FileNotFoundError:
-            # pytest not available - return default
-            return 0.5, {"status": "no_pytest", "message": "pytest not installed"}
+            # pytest not available - return neutral
+            test_results = {"status": "no_pytest", "message": "pytest not installed"}
+            fitness, components = self.fitness_calculator.calculate(
+                test_results={'passed': 0, 'total': 0},
+                parent_test_results=parent_test_results
+            )
+            test_results['fitness'] = fitness
+            test_results['fitness_components'] = components.to_dict()
+            return fitness, test_results
+            
         except Exception as e:
             logger.error(f"Test evaluation failed: {e}")
-            return 0.0, {"status": "error", "message": str(e)}
+            test_results = {"status": "error", "message": str(e)}
+            fitness, components = self.fitness_calculator.calculate(
+                test_results={'passed': 0, 'total': 1},
+                parent_test_results=parent_test_results
+            )
+            test_results['fitness'] = fitness
+            test_results['fitness_components'] = components.to_dict()
+            return fitness, test_results
+    
+    def _analyze_code_quality(self, repo_path: Path) -> Dict[str, Any]:
+        """
+        Analyze code quality metrics.
+        
+        Args:
+            repo_path: Path to repository
+            
+        Returns:
+            Dictionary with code metrics
+        """
+        metrics = {
+            'syntax_errors': 0,
+            'complexity_score': 0.0
+        }
+        
+        try:
+            # Check Python files for syntax errors
+            python_files = list(repo_path.rglob("*.py"))
+            syntax_errors = 0
+            total_complexity = 0.0
+            file_count = 0
+            
+            for py_file in python_files:
+                # Skip test files and __pycache__
+                if 'test_' in py_file.name or '__pycache__' in str(py_file):
+                    continue
+                
+                try:
+                    # Check syntax
+                    import ast
+                    content = py_file.read_text(encoding='utf-8')
+                    ast.parse(content)
+                    
+                    # Calculate complexity using radon if available
+                    try:
+                        from radon.complexity import cc_visit
+                        complexity_results = cc_visit(content)
+                        for result in complexity_results:
+                            total_complexity += result.complexity
+                        file_count += 1
+                    except ImportError:
+                        pass  # Radon not available
+                    
+                except SyntaxError:
+                    syntax_errors += 1
+                except Exception as e:
+                    logger.debug(f"Failed to analyze {py_file}: {e}")
+            
+            metrics['syntax_errors'] = syntax_errors
+            
+            if file_count > 0:
+                metrics['complexity_score'] = total_complexity / file_count
+            
+        except Exception as e:
+            logger.warning(f"Code quality analysis failed: {e}")
+        
+        return metrics

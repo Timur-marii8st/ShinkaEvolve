@@ -28,6 +28,47 @@ The framework supports **parallel evaluation of candidates** locally or on a Slu
 | 🎨 **[WebUI](docs/webui.md)** | Interactive visualization and monitoring | Real-time tracking, result analysis, debugging tools | 
 |🕹️ **[Local LLM Support](https://github.com/SakanaAI/ShinkaEvolve/blob/main/docs/support_local_llm.md)**| Instructions for Local LLMs | How to setup local LLMs on your machine|
 
+## 🏗️ Project Mode: Evolving Complete Software Projects
+
+ShinkaEvolve now supports **Project Mode** - evolution of complete multi-file software projects instead of single files. This mode uses multiple specialized agents working together:
+
+| Agent | Role | Documentation |
+|-------|------|---------------|
+| 🔬 **[Research Agent](docs/researcher_agent.md)** | Analyzes requirements and generates PRDs | Market research, tech stack recommendations |
+| 🏛️ **[Architect Agent](docs/architect_agent.md)** | Defines measurable quality metrics | Visual aesthetics, usability, engagement, game pacing |
+| 👨‍💻 **[Developer Agent](docs/project_mode.md)** | Implements features autonomously | OpenHands SDK integration, code generation |
+| 🦅 **[Predator Agent](docs/predator_agent.md)** | Generates adversarial tests | Edge cases, security, integration tests |
+
+**Key Features:**
+- 📊 **Quality Metrics**: 16+ metrics for visual aesthetics, usability, engagement, and game pacing
+- 🎯 **Gradient-Based Fitness**: Multi-component fitness provides optimization gradient even when tests fail
+- 🔄 **Git-Based Evolution**: Track lineage through git commits and branches
+- 🤖 **Multi-Agent Orchestration**: Coordinated workflow from research to testing
+
+**Quick Start:**
+```python
+from shinka.core import ProjectOrchestrator
+from shinka.agents import ResearchAgent, ArchitectAgent, OpenHandsDeveloper
+from shinka.utils import GitManager
+
+orchestrator = ProjectOrchestrator(
+    git_manager=GitManager(repo_path="./project"),
+    research_agent=ResearchAgent(),
+    architect_agent=ArchitectAgent(auto_detect_metrics=True),
+    developer_agent=OpenHandsDeveloper(),
+    use_quality_metrics=True
+)
+
+# Evolve a complete project
+result = orchestrator.initialize_generation_zero(
+    project_idea="Build a task scheduler web app",
+    project_language="javascript",
+    project_domain="web"
+)
+```
+
+See [Project Mode Documentation](docs/project_mode.md) for details.
+
 ## Installation & Quick Start 🚀
 
 ```bash

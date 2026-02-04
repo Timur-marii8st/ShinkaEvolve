@@ -54,6 +54,15 @@ dependencies = [
 search = [
     "tavily-python",  # Premium search API (optional)
 ]
+visual = [
+    "opencv-python>=4.8.0",  # Computer vision for visual metrics
+    "scikit-image>=0.21.0",  # Image processing utilities
+]
+all = [
+    "tavily-python",
+    "opencv-python>=4.8.0",
+    "scikit-image>=0.21.0",
+]
 
 [tool.setuptools]
 script-files = ["shinka/shinka_launch", "shinka/shinka_visualize"]

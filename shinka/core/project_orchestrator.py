@@ -11,7 +11,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass
 
 from shinka.database import Program
-from shinka.agents import ResearchAgent, OpenHandsDeveloper, PredatorAgent
+from shinka.agents import ResearchAgent, ArchitectAgent, OpenHandsDeveloper, PredatorAgent
 from shinka.utils import GitManager
 from shinka.core.fitness import FitnessCalculator, FitnessWeights
 
@@ -42,27 +42,32 @@ class ProjectOrchestrator:
     
     Workflow:
     1. Research Agent: Generate/use PRD
-    2. Developer Agent: Implement features
-    3. Predator Agent: Generate adversarial tests
-    4. Evaluate: Run tests and calculate fitness
+    2. Architect Agent: Define quality metrics (optional)
+    3. Developer Agent: Implement features
+    4. Predator Agent: Generate adversarial tests
+    5. Evaluate: Run tests and calculate fitness
     """
     
     def __init__(
         self,
         git_manager: GitManager,
         research_agent: Optional[ResearchAgent] = None,
+        architect_agent: Optional[ArchitectAgent] = None,
         developer_agent: Optional[OpenHandsDeveloper] = None,
         predator_agent: Optional[PredatorAgent] = None,
         results_dir: str = "./results",
         fitness_weights: Optional[FitnessWeights] = None,
+        use_quality_metrics: bool = True,
         verbose: bool = True
     ):
         """Initialize the orchestrator."""
         self.git_manager = git_manager
         self.research_agent = research_agent
+        self.architect_agent = architect_agent
         self.developer_agent = developer_agent
         self.predator_agent = predator_agent
         self.results_dir = Path(results_dir)
+        self.use_quality_metrics = use_quality_metrics
         self.verbose = verbose
         
         # Initialize fitness calculator with custom weights
@@ -70,6 +75,8 @@ class ProjectOrchestrator:
         
         if self.verbose:
             logger.info("Project Orchestrator initialized")
+            if self.architect_agent:
+                logger.info("Architect Agent enabled - quality metrics will be defined")
     
     def initialize_generation_zero(
         self,
@@ -120,6 +127,27 @@ class ProjectOrchestrator:
                 prd = self._create_basic_prd(project_idea, project_language)
                 generation_log.append("Using basic PRD template")
             
+            # Step 1.5: Architect Agent defines quality metrics (NEW!)
+            quality_contract = None
+            if self.architect_agent and self.use_quality_metrics:
+                if self.verbose:
+                    logger.info("Step 1.5: Defining quality metrics...")
+                
+                try:
+                    quality_contract = self.architect_agent.define_quality_contract(
+                        prd=prd,
+                        project_language=project_language,
+                        project_domain=project_domain
+                    )
+                    
+                    # Append metrics to PRD
+                    prd += "\n\n" + quality_contract.to_markdown()
+                    generation_log.append(f"Quality metrics defined: {len(quality_contract.get_all_metrics())} metrics")
+                    
+                except Exception as e:
+                    logger.warning(f"Architect Agent failed: {e}")
+                    generation_log.append(f"Quality metrics skipped: {e}")
+            
             # Step 2: Initialize repository
             repo_path = self.results_dir / "gen_0" / "repo"
             repo_path.mkdir(parents=True, exist_ok=True)
@@ -160,7 +188,8 @@ class ProjectOrchestrator:
                     "prd": prd,
                     "project_idea": project_idea,
                     "language": project_language,
-                    "domain": project_domain
+                    "domain": project_domain,
+                    "quality_contract": quality_contract.to_dict() if quality_contract else None
                 }
             )
             

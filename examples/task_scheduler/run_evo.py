@@ -103,13 +103,13 @@ evo_config = EvolutionConfig(
     
     # Meta-learning for recommendations
     meta_rec_interval=10,
-    meta_llm_models=["gpt-4o-mini"],
-    meta_llm_kwargs=dict(temperature=0.5, max_tokens=4000),
+    meta_llm_models=["google/gemini-3-flash-preview"],
+    meta_llm_kwargs=dict(temperature=0.5, max_tokens=5000),
     
     # Embedding for code similarity
     # Note: Set to None if you don't have OpenAI API key
     # embedding_model=None,  # Disables embedding-based similarity
-    embedding_model="text-embedding-3-small",
+    embedding_model="qwen/qwen3-embedding-8b",
     code_embed_sim_threshold=0.98,
     
     # ========================================
@@ -119,9 +119,9 @@ evo_config = EvolutionConfig(
     
     # Multiple LLM judges for novelty assessment
     novelty_llm_models=[
-        "gpt-4o-mini",           # Fast and cheap
-        "gpt-4o",                # Balanced
-        "anthropic/claude-sonnet-4",  # High quality
+        "google/gemini-3-flash-preview",           # Fast and cheap
+        "moonshotai/kimi-k2.5",                # Balanced
+        "anthropic/claude-sonnet-4.5",  # High quality
     ],
     
     # Weights for each judge (auto-normalized)

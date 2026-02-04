@@ -16,11 +16,12 @@ logger = logging.getLogger(__name__)
 class FitnessWeights:
     """Weights for fitness components."""
     
-    test_pass_rate: float = 0.4
+    test_pass_rate: float = 0.3
     test_improvement: float = 0.2
-    code_coverage: float = 0.15
-    syntax_valid: float = 0.15
+    code_coverage: float = 0.1
+    syntax_valid: float = 0.1
     complexity_penalty: float = 0.1
+    quality_metrics: float = 0.2  # NEW: Quality metrics from Architect
     
     def __post_init__(self):
         """Validate weights sum to 1.0."""
@@ -29,7 +30,8 @@ class FitnessWeights:
             self.test_improvement +
             self.code_coverage +
             self.syntax_valid +
-            self.complexity_penalty
+            self.complexity_penalty +
+            self.quality_metrics
         )
         if abs(total - 1.0) > 0.01:
             logger.warning(f"Fitness weights sum to {total}, not 1.0. Normalizing...")
@@ -39,6 +41,7 @@ class FitnessWeights:
             self.code_coverage /= total
             self.syntax_valid /= total
             self.complexity_penalty /= total
+            self.quality_metrics /= total
     
     def redistribute_if_missing(self, missing_components: list) -> 'FitnessWeights':
         """
@@ -55,7 +58,8 @@ class FitnessWeights:
             'test_improvement': self.test_improvement,
             'code_coverage': self.code_coverage,
             'syntax_valid': self.syntax_valid,
-            'complexity_penalty': self.complexity_penalty
+            'complexity_penalty': self.complexity_penalty,
+            'quality_metrics': self.quality_metrics
         }
         
         # Calculate total weight of missing components
@@ -85,6 +89,7 @@ class FitnessComponents:
     code_coverage: float = 0.0
     syntax_valid: float = 1.0  # Default to valid
     complexity_penalty: float = 0.0
+    quality_metrics: float = 0.0  # NEW: Quality metrics score
     
     # Metadata
     tests_passed: int = 0
@@ -94,6 +99,9 @@ class FitnessComponents:
     coverage_branch: float = 0.0
     syntax_errors: int = 0
     complexity_score: float = 0.0
+    metrics_passed: int = 0  # NEW
+    metrics_total: int = 0  # NEW
+    metrics_details: Dict[str, Any] = field(default_factory=dict)  # NEW
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -103,7 +111,8 @@ class FitnessComponents:
                 'test_improvement': self.test_improvement,
                 'code_coverage': self.code_coverage,
                 'syntax_valid': self.syntax_valid,
-                'complexity_penalty': self.complexity_penalty
+                'complexity_penalty': self.complexity_penalty,
+                'quality_metrics': self.quality_metrics
             },
             'metadata': {
                 'tests_passed': self.tests_passed,
@@ -112,7 +121,10 @@ class FitnessComponents:
                 'coverage_line': self.coverage_line,
                 'coverage_branch': self.coverage_branch,
                 'syntax_errors': self.syntax_errors,
-                'complexity_score': self.complexity_score
+                'complexity_score': self.complexity_score,
+                'metrics_passed': self.metrics_passed,
+                'metrics_total': self.metrics_total,
+                'metrics_details': self.metrics_details
             }
         }
 
@@ -150,7 +162,8 @@ class FitnessCalculator:
         test_results: Dict[str, Any],
         parent_test_results: Optional[Dict[str, Any]] = None,
         code_metrics: Optional[Dict[str, Any]] = None,
-        coverage_data: Optional[Dict[str, Any]] = None
+        coverage_data: Optional[Dict[str, Any]] = None,
+        quality_metrics_results: Optional[Dict[str, Any]] = None
     ) -> Tuple[float, FitnessComponents]:
         """
         Calculate multi-component fitness.
@@ -160,6 +173,7 @@ class FitnessCalculator:
             parent_test_results: Parent's test results (for improvement calculation)
             code_metrics: Code quality metrics (complexity, etc.)
             coverage_data: Code coverage data
+            quality_metrics_results: Quality metrics from Architect Agent
             
         Returns:
             Tuple of (combined_fitness, components)
@@ -253,6 +267,23 @@ class FitnessCalculator:
             components.complexity_penalty = 1.0
             missing_components.append('complexity_penalty')
         
+        # 6. Quality Metrics (NEW)
+        if quality_metrics_results:
+            metrics_passed = quality_metrics_results.get('passed', 0)
+            metrics_total = quality_metrics_results.get('total', 0)
+            metrics_details = quality_metrics_results.get('details', {})
+            
+            if metrics_total > 0:
+                components.quality_metrics = metrics_passed / metrics_total
+            else:
+                components.quality_metrics = 0.5  # No metrics = neutral
+            
+            components.metrics_passed = metrics_passed
+            components.metrics_total = metrics_total
+            components.metrics_details = metrics_details
+        else:
+            missing_components.append('quality_metrics')
+        
         # Redistribute weights if components are missing
         effective_weights = self.weights
         if missing_components:
@@ -265,7 +296,8 @@ class FitnessCalculator:
             components.test_improvement * effective_weights.test_improvement +
             components.code_coverage * effective_weights.code_coverage +
             components.syntax_valid * effective_weights.syntax_valid +
-            components.complexity_penalty * effective_weights.complexity_penalty
+            components.complexity_penalty * effective_weights.complexity_penalty +
+            components.quality_metrics * effective_weights.quality_metrics
         )
         
         # Ensure fitness is in [0, 1]
@@ -321,6 +353,7 @@ def calculate_fitness(
     parent_test_results: Optional[Dict[str, Any]] = None,
     code_metrics: Optional[Dict[str, Any]] = None,
     coverage_data: Optional[Dict[str, Any]] = None,
+    quality_metrics_results: Optional[Dict[str, Any]] = None,
     weights: Optional[FitnessWeights] = None
 ) -> Tuple[float, Dict[str, Any]]:
     """
@@ -331,6 +364,7 @@ def calculate_fitness(
         parent_test_results: Parent's test results
         code_metrics: Code quality metrics
         coverage_data: Coverage data
+        quality_metrics_results: Quality metrics results
         weights: Custom weights
         
     Returns:
@@ -341,6 +375,7 @@ def calculate_fitness(
         test_results=test_results,
         parent_test_results=parent_test_results,
         code_metrics=code_metrics,
-        coverage_data=coverage_data
+        coverage_data=coverage_data,
+        quality_metrics_results=quality_metrics_results
     )
     return fitness, components.to_dict()

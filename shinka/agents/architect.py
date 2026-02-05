@@ -24,6 +24,14 @@ except ImportError:
     LLMClient = None
     HAS_LLM = False
 
+# Optional search tool import
+try:
+    from shinka.tools import SearchTool
+    HAS_SEARCH = True
+except ImportError:
+    SearchTool = None
+    HAS_SEARCH = False
+
 logger = logging.getLogger(__name__)
 
 
@@ -110,6 +118,8 @@ class ArchitectAgent:
         auto_detect_metrics: bool = True,
         force_metrics: Optional[List[str]] = None,
         exclude_metrics: Optional[List[str]] = None,
+        enable_metric_discovery: bool = True,
+        search_tool: Optional["SearchTool"] = None,
     ):
         """
         Initialize Architect Agent.
@@ -119,6 +129,8 @@ class ArchitectAgent:
             auto_detect_metrics: Automatically detect metrics from project type
             force_metrics: Metric names to always include
             exclude_metrics: Metric names to never include
+            enable_metric_discovery: Enable dynamic metric discovery from internet
+            search_tool: Search tool for metric discovery (optional, auto-created if None)
         """
         if llm_client and not HAS_LLM:
             logger.warning("LLM client provided but shinka.llm not available")
@@ -129,6 +141,16 @@ class ArchitectAgent:
         self.force_metrics = force_metrics or []
         self.exclude_metrics = exclude_metrics or []
         self.registry = get_metrics_registry()
+        
+        # Metric discovery setup
+        self.enable_discovery = enable_metric_discovery and HAS_SEARCH
+        if self.enable_discovery:
+            self.search_tool = search_tool or (SearchTool() if HAS_SEARCH else None)
+            if not self.search_tool:
+                logger.warning("Metric discovery enabled but SearchTool not available")
+                self.enable_discovery = False
+        else:
+            self.search_tool = None
     
     def define_quality_contract(
         self,
@@ -158,6 +180,16 @@ class ArchitectAgent:
             metrics = self._select_metrics_hybrid(prd, project_type)
         else:
             metrics = self._select_metrics_manual()
+        
+        # 2.5. Discover domain-specific metrics (NEW!)
+        if self.enable_discovery:
+            try:
+                discovered = self.discover_domain_metrics(project_type, prd)
+                if discovered:
+                    metrics.extend(discovered)
+                    logger.info(f"Discovered {len(discovered)} domain-specific metrics")
+            except Exception as e:
+                logger.warning(f"Metric discovery failed: {e}")
         
         # 3. Split into primary/secondary
         primary, secondary = self._prioritize_metrics(metrics, project_type)
@@ -426,3 +458,418 @@ Example: visual_entropy, response_time, flow_state
             return f"= {metric.target_range[0]:.2f}"
         else:
             return str(metric.target_range)
+    
+    def discover_domain_metrics(
+        self,
+        project_type: str,
+        prd: str
+    ) -> List[Metric]:
+        """
+        Discover domain-specific metrics from internet research.
+        
+        This method:
+        1. Searches for quality metrics specific to the project domain
+        2. Extracts metric definitions from search results
+        3. Generates Python code to measure these metrics
+        4. Returns Metric objects that can be used in evaluation
+        
+        Args:
+            project_type: Classified project type (e.g., "web_ui", "game")
+            prd: Product Requirements Document
+        
+        Returns:
+            List of dynamically discovered Metric objects
+        """
+        if not self.search_tool:
+            logger.warning("Search tool not available for metric discovery")
+            return []
+        
+        logger.info(f"Discovering domain-specific metrics for {project_type}...")
+        
+        # 1. Build search query
+        query = self._build_metric_search_query(project_type, prd)
+        logger.debug(f"Search query: {query}")
+        
+        # 2. Search for metrics
+        try:
+            search_results = self.search_tool.search(query, max_results=5)
+        except Exception as e:
+            logger.error(f"Search failed: {e}")
+            return []
+        
+        if not search_results:
+            logger.info("No search results found")
+            return []
+        
+        # 3. Extract metric definitions using LLM
+        if not self.llm_client:
+            logger.warning("LLM client required for metric extraction")
+            return []
+        
+        metric_definitions = self._extract_metrics_from_results(
+            search_results, project_type
+        )
+        
+        if not metric_definitions:
+            logger.info("No metrics extracted from search results")
+            return []
+        
+        # 4. Generate Metric objects
+        generated_metrics = []
+        for definition in metric_definitions:
+            try:
+                metric = self._create_metric_from_definition(definition)
+                if metric:
+                    generated_metrics.append(metric)
+                    logger.info(f"Generated metric: {metric.name}")
+            except Exception as e:
+                logger.warning(f"Failed to generate metric: {e}")
+        
+        return generated_metrics
+    
+    def _build_metric_search_query(self, project_type: str, prd: str) -> str:
+        """
+        Build search query for finding domain-specific metrics.
+        
+        Args:
+            project_type: Project type
+            prd: PRD text
+        
+        Returns:
+            Search query string
+        """
+        # Extract key terms from PRD
+        prd_lower = prd.lower()
+        key_terms = []
+        
+        # Domain-specific terms
+        if 'game' in project_type:
+            key_terms.append('game')
+            if 'rpg' in prd_lower:
+                key_terms.append('RPG')
+            elif 'fps' in prd_lower or 'shooter' in prd_lower:
+                key_terms.append('FPS')
+            elif 'strategy' in prd_lower:
+                key_terms.append('strategy')
+        elif 'web' in project_type:
+            key_terms.append('web application')
+            if 'ecommerce' in prd_lower or 'e-commerce' in prd_lower:
+                key_terms.append('ecommerce')
+            elif 'social' in prd_lower:
+                key_terms.append('social media')
+        elif 'mobile' in project_type:
+            key_terms.append('mobile app')
+        
+        # Build query
+        domain = ' '.join(key_terms) if key_terms else project_type.replace('_', ' ')
+        query = f"{domain} quality metrics measurement best practices"
+        
+        return query
+    
+    def _extract_metrics_from_results(
+        self,
+        search_results: List[Dict[str, Any]],
+        project_type: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Extract metric definitions from search results using LLM.
+        
+        Args:
+            search_results: List of search result dicts
+            project_type: Project type
+        
+        Returns:
+            List of metric definition dicts
+        """
+        # Combine search results into context
+        context_parts = []
+        for i, result in enumerate(search_results[:5], 1):
+            context_parts.append(f"Source {i}: {result.get('title', 'Unknown')}")
+            context_parts.append(result.get('snippet', ''))
+            context_parts.append("")
+        
+        context = "\n".join(context_parts)
+        
+        # Build extraction prompt
+        prompt = f"""You are an expert software architect analyzing quality metrics.
+
+Project Type: {project_type}
+
+Research Results:
+{context}
+
+Task: Extract 2-3 measurable quality metrics that are:
+1. Specific to this project type
+2. Quantitatively measurable (not subjective)
+3. Actionable (can be improved through code changes)
+4. NOT already common (avoid generic metrics like "response time")
+
+For each metric, provide:
+- name: Short identifier (snake_case)
+- description: What it measures
+- category: One of [visual, usability, engagement, game, performance]
+- measurement_method: How to measure it (brief description)
+- target_range: Optimal value range (e.g., "0.6-0.8" or ">0.7")
+- weight: Importance (0.0-1.0)
+
+Respond in JSON format:
+{{
+  "metrics": [
+    {{
+      "name": "metric_name",
+      "description": "What it measures",
+      "category": "category_name",
+      "measurement_method": "How to measure",
+      "target_range": "0.6-0.8",
+      "weight": 0.3
+    }}
+  ]
+}}
+
+Respond with ONLY valid JSON, no other text."""
+
+        try:
+            response = self.llm_client.query(prompt, max_tokens=800)
+            
+            # Parse JSON response
+            import json
+            # Try to extract JSON from response
+            if '```json' in response:
+                json_str = response.split('```json')[1].split('```')[0].strip()
+            elif '```' in response:
+                json_str = response.split('```')[1].split('```')[0].strip()
+            else:
+                json_str = response.strip()
+            
+            data = json.loads(json_str)
+            metrics = data.get('metrics', [])
+            
+            logger.info(f"Extracted {len(metrics)} metrics from search results")
+            return metrics
+            
+        except Exception as e:
+            logger.error(f"Failed to extract metrics: {e}")
+            return []
+    
+    def _create_metric_from_definition(
+        self,
+        definition: Dict[str, Any]
+    ) -> Optional[Metric]:
+        """
+        Create a Metric object from a definition dict.
+        
+        Args:
+            definition: Metric definition from LLM
+        
+        Returns:
+            Metric object or None if creation fails
+        """
+        try:
+            name = definition.get('name', 'unknown_metric')
+            description = definition.get('description', '')
+            category_str = definition.get('category', 'usability')
+            weight = float(definition.get('weight', 0.2))
+            target_str = definition.get('target_range', '')
+            measurement_method = definition.get('measurement_method', '')
+            
+            # Parse category
+            try:
+                category = MetricCategory(category_str)
+            except ValueError:
+                category = MetricCategory.USABILITY
+            
+            # Parse target range
+            target_range, target_operator = self._parse_target_range(target_str)
+            
+            # Generate evaluation function
+            eval_func = self._generate_evaluation_function(
+                name, measurement_method, target_range, target_operator
+            )
+            
+            # Create metric
+            metric = Metric(
+                name=name,
+                description=description,
+                category=category,
+                evaluate_func=eval_func,
+                target_range=target_range,
+                target_operator=target_operator,
+                weight=weight,
+                metadata={
+                    'source': 'discovered',
+                    'measurement_method': measurement_method
+                }
+            )
+            
+            return metric
+            
+        except Exception as e:
+            logger.error(f"Failed to create metric from definition: {e}")
+            return None
+    
+    def _parse_target_range(
+        self,
+        target_str: str
+    ) -> Tuple[Optional[Tuple[float, float]], str]:
+        """
+        Parse target range string into tuple and operator.
+        
+        Args:
+            target_str: Target string like "0.6-0.8" or ">0.7"
+        
+        Returns:
+            (target_range, operator)
+        """
+        target_str = target_str.strip()
+        
+        if not target_str:
+            return None, "range"
+        
+        # Range: "0.6-0.8"
+        if '-' in target_str and not target_str.startswith('>') and not target_str.startswith('<'):
+            parts = target_str.split('-')
+            if len(parts) == 2:
+                try:
+                    low = float(parts[0].strip())
+                    high = float(parts[1].strip())
+                    return (low, high), "range"
+                except ValueError:
+                    pass
+        
+        # Greater than: ">0.7" or ">=0.7"
+        if target_str.startswith('>='):
+            try:
+                val = float(target_str[2:].strip())
+                return (val, float('inf')), ">="
+            except ValueError:
+                pass
+        elif target_str.startswith('>'):
+            try:
+                val = float(target_str[1:].strip())
+                return (val, float('inf')), ">"
+            except ValueError:
+                pass
+        
+        # Less than: "<0.3" or "<=0.3"
+        if target_str.startswith('<='):
+            try:
+                val = float(target_str[2:].strip())
+                return (float('-inf'), val), "<="
+            except ValueError:
+                pass
+        elif target_str.startswith('<'):
+            try:
+                val = float(target_str[1:].strip())
+                return (float('-inf'), val), "<"
+            except ValueError:
+                pass
+        
+        # Default: try to parse as single value
+        try:
+            val = float(target_str)
+            return (val, val), "=="
+        except ValueError:
+            return None, "range"
+    
+    def _generate_evaluation_function(
+        self,
+        name: str,
+        measurement_method: str,
+        target_range: Optional[Tuple[float, float]],
+        target_operator: str
+    ):
+        """
+        Generate evaluation function for discovered metric.
+        
+        Args:
+            name: Metric name
+            measurement_method: Description of how to measure
+            target_range: Target value range
+            target_operator: Comparison operator
+        
+        Returns:
+            Evaluation function
+        """
+        def evaluate(data: Any) -> "MetricResult":
+            """
+            Dynamically generated evaluation function.
+            
+            This is a placeholder that expects data in the format:
+            {'value': float} or {'values': List[float]}
+            """
+            from shinka.metrics.base import MetricResult
+            
+            try:
+                # Extract value from data
+                if isinstance(data, dict):
+                    if 'value' in data:
+                        value = float(data['value'])
+                    elif 'values' in data:
+                        import numpy as np
+                        value = float(np.mean(data['values']))
+                    else:
+                        # Try to find any numeric value
+                        for v in data.values():
+                            if isinstance(v, (int, float)):
+                                value = float(v)
+                                break
+                        else:
+                            return MetricResult(
+                                passed=False,
+                                value=0.0,
+                                message=f"No numeric value found in data for {name}"
+                            )
+                elif isinstance(data, (int, float)):
+                    value = float(data)
+                else:
+                    return MetricResult(
+                        passed=False,
+                        value=0.0,
+                        message=f"Invalid data type for {name}: {type(data)}"
+                    )
+                
+                # Check against target
+                if target_range is None:
+                    # No target - always pass
+                    return MetricResult(
+                        passed=True,
+                        value=value,
+                        message=f"{name}: {value:.3f} (no target)"
+                    )
+                
+                passed = False
+                if target_operator == "range":
+                    passed = target_range[0] <= value <= target_range[1]
+                elif target_operator in [">", ">="]:
+                    passed = value >= target_range[0]
+                elif target_operator in ["<", "<="]:
+                    passed = value <= target_range[1]
+                elif target_operator == "==":
+                    passed = abs(value - target_range[0]) < 0.01
+                
+                return MetricResult(
+                    passed=passed,
+                    value=value,
+                    message=f"{name}: {value:.3f} (target: {target_operator} {target_range})"
+                )
+                
+            except Exception as e:
+                return MetricResult(
+                    passed=False,
+                    value=0.0,
+                    message=f"Evaluation failed for {name}: {str(e)}"
+                )
+        
+        # Add metadata to function
+        evaluate.__doc__ = f"""
+        Metric: {name}
+        Measurement: {measurement_method}
+        Target: {target_operator} {target_range}
+        
+        Expected data format:
+        - {{'value': float}} - Single value
+        - {{'values': List[float]}} - Multiple values (will be averaged)
+        - float - Direct numeric value
+        """
+        
+        return evaluate

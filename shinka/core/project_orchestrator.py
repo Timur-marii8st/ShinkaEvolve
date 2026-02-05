@@ -301,6 +301,8 @@ class ProjectOrchestrator:
             
             # Step 5: Predator Agent generates tests
             test_suites = []
+            quality_contract = parent_program.artifacts.get("quality_contract")
+            
             if self.predator_agent:
                 if self.verbose:
                     logger.info("Step 5: Predator generating tests...")
@@ -309,7 +311,8 @@ class ProjectOrchestrator:
                     prd=prd,
                     target_language=parent_program.artifacts.get("language", "python"),
                     test_types=["unit", "integration"],
-                    coverage_target=0.8
+                    coverage_target=0.8,
+                    quality_contract=quality_contract  # Pass quality contract
                 )
                 
                 if test_result.success:
@@ -329,7 +332,9 @@ class ProjectOrchestrator:
             # Get parent test results for improvement calculation
             parent_test_results = parent_program.artifacts.get("test_results")
             fitness, test_results = self._evaluate_project(
-                new_repo, test_suites, parent_test_results=parent_test_results
+                new_repo, test_suites, 
+                parent_test_results=parent_test_results,
+                quality_contract=quality_contract  # Pass quality contract
             )
             generation_log.append(f"Fitness: {fitness:.3f}")
             
@@ -422,7 +427,8 @@ class ProjectOrchestrator:
         self,
         repo_path: Path,
         test_suites: List[str],
-        parent_test_results: Optional[Dict[str, Any]] = None
+        parent_test_results: Optional[Dict[str, Any]] = None,
+        quality_contract: Optional[Dict[str, Any]] = None
     ) -> Tuple[float, Dict[str, Any]]:
         """
         Evaluate project using multi-component fitness.
@@ -431,6 +437,7 @@ class ProjectOrchestrator:
             repo_path: Path to project repository
             test_suites: List of test suite paths
             parent_test_results: Parent's test results for improvement calculation
+            quality_contract: Quality contract with metrics to evaluate
             
         Returns:
             Tuple of (fitness_score, test_results_with_components)
@@ -513,12 +520,20 @@ class ProjectOrchestrator:
             # Get code metrics (syntax check)
             code_metrics = self._analyze_code_quality(repo_path)
             
+            # Evaluate quality metrics if contract provided
+            quality_metrics_results = None
+            if quality_contract:
+                quality_metrics_results = self._evaluate_quality_metrics(
+                    repo_path, quality_contract, output
+                )
+            
             # Calculate multi-component fitness
             fitness, components = self.fitness_calculator.calculate(
                 test_results=test_results,
                 parent_test_results=parent_test_results,
                 code_metrics=code_metrics,
-                coverage_data=coverage_data
+                coverage_data=coverage_data,
+                quality_metrics_results=quality_metrics_results
             )
             
             # Add fitness components to results
@@ -526,7 +541,9 @@ class ProjectOrchestrator:
             test_results['fitness_components'] = components.to_dict()
             
             if self.verbose:
-                logger.info(f"Fitness: {fitness:.3f} (tests: {passed}/{total}, coverage: {coverage_data.get('line_coverage', 0.0):.1%})")
+                logger.info(f"Fitness: {fitness:.3f} (tests: {passed}/{total}, coverage: {coverage_data.get('line_coverage', 0.0) if coverage_data else 0.0:.1%})")
+                if quality_metrics_results:
+                    logger.info(f"Quality metrics: {quality_metrics_results.get('passed', 0)}/{quality_metrics_results.get('total', 0)} passed")
             
             return fitness, test_results
             
@@ -619,3 +636,68 @@ class ProjectOrchestrator:
             logger.warning(f"Code quality analysis failed: {e}")
         
         return metrics
+    
+    def _evaluate_quality_metrics(
+        self,
+        repo_path: Path,
+        quality_contract: Dict[str, Any],
+        test_output: str
+    ) -> Dict[str, Any]:
+        """
+        Evaluate quality metrics from contract.
+        
+        Args:
+            repo_path: Path to repository
+            quality_contract: Quality contract with metrics
+            test_output: Test output (may contain metrics test results)
+            
+        Returns:
+            Dictionary with metrics evaluation results
+        """
+        try:
+            # Get all metrics from contract
+            primary_metrics = quality_contract.get('primary_metrics', [])
+            secondary_metrics = quality_contract.get('secondary_metrics', [])
+            all_metrics = primary_metrics + secondary_metrics
+            
+            if not all_metrics:
+                return None
+            
+            # Parse metrics test results from output
+            # Look for "test_metric_" pattern in pytest output
+            metrics_passed = 0
+            metrics_failed = 0
+            metrics_skipped = 0
+            metrics_details = {}
+            
+            for metric in all_metrics:
+                metric_name = metric.get('name', 'unknown')
+                test_name = f"test_metric_{metric_name.replace('-', '_')}"
+                
+                # Check if test passed/failed/skipped
+                if f"{test_name} PASSED" in test_output:
+                    metrics_passed += 1
+                    metrics_details[metric_name] = {'status': 'passed', 'value': None}
+                elif f"{test_name} FAILED" in test_output:
+                    metrics_failed += 1
+                    metrics_details[metric_name] = {'status': 'failed', 'value': None}
+                elif f"{test_name} SKIPPED" in test_output:
+                    metrics_skipped += 1
+                    metrics_details[metric_name] = {'status': 'skipped', 'value': None}
+                else:
+                    # Test not found - assume not run
+                    metrics_details[metric_name] = {'status': 'not_run', 'value': None}
+            
+            metrics_total = len(all_metrics)
+            
+            return {
+                'passed': metrics_passed,
+                'failed': metrics_failed,
+                'skipped': metrics_skipped,
+                'total': metrics_total,
+                'details': metrics_details
+            }
+            
+        except Exception as e:
+            logger.warning(f"Quality metrics evaluation failed: {e}")
+            return None

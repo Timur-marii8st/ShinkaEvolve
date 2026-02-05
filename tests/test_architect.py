@@ -20,7 +20,7 @@ class TestMetricsRegistry:
         """Test filtering metrics by category."""
         registry = get_metrics_registry()
         
-        visual_metrics = registry.get_by_category(MetricCategory.VISUAL)
+        visual_metrics = registry.list_by_category(MetricCategory.VISUAL)
         assert len(visual_metrics) > 0, "Should have visual metrics"
         
         for metric in visual_metrics:

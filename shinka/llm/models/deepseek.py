@@ -38,6 +38,8 @@ def query_deepseek(
     **kwargs,
 ) -> QueryResult:
     """Query DeepSeek model."""
+    request_kwargs = dict(kwargs)
+    request_kwargs.setdefault("timeout", 120)
     if output_model is not None:
         raise NotImplementedError("Structured output not supported for DeepSeek.")
     new_msg_history = msg_history + [{"role": "user", "content": msg}]
@@ -47,14 +49,14 @@ def query_deepseek(
             {"role": "system", "content": system_msg},
             *new_msg_history,
         ],
-        **kwargs,
+        **request_kwargs,
         n=1,
         stop=None,
     )
     content = response.choices[0].message.content
     try:
         thought = response.choices[0].message.reasoning_content
-    except:
+    except (AttributeError, IndexError):
         thought = ""
     new_msg_history.append({"role": "assistant", "content": content})
     input_cost = DEEPSEEK_MODELS[model]["input_price"] * response.usage.prompt_tokens
@@ -67,7 +69,7 @@ def query_deepseek(
         system_msg=system_msg,
         new_msg_history=new_msg_history,
         model_name=model,
-        kwargs=kwargs,
+        kwargs=request_kwargs,
         input_tokens=response.usage.prompt_tokens,
         output_tokens=response.usage.completion_tokens,
         cost=input_cost + output_cost,

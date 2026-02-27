@@ -16,6 +16,9 @@ from shinka.metrics import (
     get_metrics_registry,
 )
 
+# Import metric generator
+from shinka.agents.metric_generator import MetricGenerator, create_dynamic_metric_class
+
 # Optional LLM import
 try:
     from shinka.llm import LLMClient
@@ -142,6 +145,9 @@ class ArchitectAgent:
         self.exclude_metrics = exclude_metrics or []
         self.registry = get_metrics_registry()
         
+        # Metric generator for custom metrics
+        self.metric_generator = MetricGenerator(llm_client) if llm_client else None
+        
         # Metric discovery setup
         self.enable_discovery = enable_metric_discovery and HAS_SEARCH
         if self.enable_discovery:
@@ -157,14 +163,16 @@ class ArchitectAgent:
         prd: str,
         project_language: Optional[str] = None,
         project_domain: Optional[str] = None,
+        proposed_metrics: Optional[List[Dict[str, Any]]] = None,
     ) -> QualityContract:
         """
-        Define quality contract from PRD.
+        Define quality contract from PRD and proposed metrics.
         
         Args:
             prd: Product Requirements Document
             project_language: Programming language (optional)
             project_domain: Domain (web, game, cli, etc.)
+            proposed_metrics: Metrics proposed by Research Agent (NEW!)
         
         Returns:
             QualityContract with selected metrics
@@ -175,26 +183,77 @@ class ArchitectAgent:
         project_type = self._classify_project(prd, project_language, project_domain)
         logger.info(f"Project type: {project_type}")
         
-        # 2. Select metrics
-        if self.auto_detect:
-            metrics = self._select_metrics_hybrid(prd, project_type)
-        else:
-            metrics = self._select_metrics_manual()
+        # 2. Validate proposed metrics (NEW!)
+        validated_metrics = []
+        if proposed_metrics:
+            logger.info(f"Validating {len(proposed_metrics)} proposed metrics...")
+            for metric_spec in proposed_metrics:
+                if self._validate_proposed_metric(metric_spec):
+                    # Convert to Metric object
+                    metric = self._convert_proposed_to_metric(metric_spec)
+                    if metric:
+                        validated_metrics.append(metric)
+                        logger.info(f"✅ Validated: {metric.name}")
+                else:
+                    logger.warning(f"❌ Rejected: {metric_spec.get('name', 'unknown')}")
+            
+            logger.info(f"Validated {len(validated_metrics)}/{len(proposed_metrics)} proposed metrics")
         
-        # 2.5. Discover domain-specific metrics (NEW!)
+        # 3. Select standard metrics from registry
+        if self.auto_detect:
+            standard_metrics = self._select_metrics_hybrid(prd, project_type)
+        else:
+            standard_metrics = self._select_metrics_manual()
+        
+        # 4. Combine validated + standard (avoid duplicates)
+        all_metrics = validated_metrics.copy()
+        validated_names = {m.name for m in validated_metrics}
+        
+        for metric in standard_metrics:
+            if metric.name not in validated_names:
+                all_metrics.append(metric)
+        
+        logger.info(f"Total metrics: {len(all_metrics)} ({len(validated_metrics)} proposed + {len(all_metrics) - len(validated_metrics)} standard)")
+        
+        # 5. Discover domain-specific metrics (if enabled)
         if self.enable_discovery:
             try:
                 discovered = self.discover_domain_metrics(project_type, prd)
                 if discovered:
-                    metrics.extend(discovered)
+                    all_metrics.extend(discovered)
                     logger.info(f"Discovered {len(discovered)} domain-specific metrics")
             except Exception as e:
                 logger.warning(f"Metric discovery failed: {e}")
         
-        # 3. Split into primary/secondary
-        primary, secondary = self._prioritize_metrics(metrics, project_type)
+        # 6. Generate custom metrics with LLM (if enabled and needed)
+        if self.metric_generator and len(all_metrics) < 10:
+            try:
+                logger.info("Generating custom metrics for unique requirements...")
+                existing_names = [m.name for m in all_metrics]
+                custom_specs = self.metric_generator.generate_custom_metrics(
+                    prd=prd,
+                    project_type=project_type,
+                    existing_metrics=existing_names,
+                    max_metrics=min(3, 10 - len(all_metrics))
+                )
+                
+                # Convert specs to Metric objects
+                for spec in custom_specs:
+                    try:
+                        custom_metric = create_dynamic_metric_class(spec)
+                        all_metrics.append(custom_metric)
+                        logger.info(f"✨ Generated custom metric: {spec.name}")
+                        logger.info(f"   Rationale: {spec.rationale}")
+                    except Exception as e:
+                        logger.error(f"Failed to create custom metric {spec.name}: {e}")
+            
+            except Exception as e:
+                logger.warning(f"Custom metric generation failed: {e}")
         
-        # 4. Create contract
+        # 7. Split into primary/secondary
+        primary, secondary = self._prioritize_metrics(all_metrics, project_type)
+        
+        # 8. Create contract
         contract = QualityContract(
             project_type=project_type,
             primary_metrics=primary,
@@ -873,3 +932,167 @@ Respond with ONLY valid JSON, no other text."""
         """
         
         return evaluate
+
+    
+    def _validate_proposed_metric(self, metric_spec: Dict[str, Any]) -> bool:
+        """
+        Validate proposed metric from Research Agent.
+        
+        Checks:
+        - Has required fields
+        - Name is valid
+        - Target is measurable
+        - Category is valid
+        
+        Args:
+            metric_spec: Metric specification from Research Agent
+        
+        Returns:
+            True if valid, False otherwise
+        """
+        # Check required fields
+        required_fields = ['name', 'description', 'category']
+        for field in required_fields:
+            if field not in metric_spec:
+                logger.warning(f"Missing required field: {field}")
+                return False
+        
+        # Check name is valid identifier
+        name = metric_spec['name']
+        if not name or not name.replace('_', '').replace('-', '').isalnum():
+            logger.warning(f"Invalid metric name: {name}")
+            return False
+        
+        # Check category is valid
+        valid_categories = ['visual', 'usability', 'engagement', 'game', 
+                           'performance', 'reliability', 'security', 'quality', 'custom']
+        category = metric_spec.get('category', '').lower()
+        if category not in valid_categories:
+            logger.warning(f"Invalid category: {category}")
+            return False
+        
+        # Check has target
+        if 'suggested_target' not in metric_spec:
+            logger.warning(f"Missing suggested_target for {name}")
+            return False
+        
+        return True
+    
+    def _convert_proposed_to_metric(self, metric_spec: Dict[str, Any]) -> Optional[Metric]:
+        """
+        Convert proposed metric spec to Metric object.
+        
+        Args:
+            metric_spec: Metric specification from Research Agent
+        
+        Returns:
+            Metric instance or None if conversion fails
+        """
+        try:
+            from shinka.metrics.base import Metric, MetricCategory, MetricResult
+            
+            # Map category string to enum
+            category_map = {
+                'visual': MetricCategory.VISUAL,
+                'usability': MetricCategory.USABILITY,
+                'engagement': MetricCategory.ENGAGEMENT,
+                'game': MetricCategory.GAME,
+                'performance': MetricCategory.CUSTOM,
+                'reliability': MetricCategory.CUSTOM,
+                'security': MetricCategory.CUSTOM,
+                'quality': MetricCategory.CUSTOM,
+                'custom': MetricCategory.CUSTOM
+            }
+            
+            category_str = metric_spec.get('category', 'custom').lower()
+            category = category_map.get(category_str, MetricCategory.CUSTOM)
+            
+            # Parse target
+            target_str = metric_spec.get('suggested_target', '')
+            target_range, target_operator = self._parse_target_string(target_str)
+            
+            # Get weight from priority
+            priority = metric_spec.get('priority', 'medium').lower()
+            weight_map = {'high': 0.25, 'medium': 0.15, 'low': 0.10}
+            weight = weight_map.get(priority, 0.15)
+            
+            # Create simple metric class
+            class ProposedMetric(Metric):
+                def __init__(self, spec):
+                    super().__init__(
+                        name=spec['name'],
+                        description=spec['description'],
+                        category=category,
+                        target_range=target_range,
+                        target_operator=target_operator,
+                        weight=weight
+                    )
+                    self.source = spec.get('source', 'research_agent')
+                    self.rationale = spec.get('rationale', '')
+                
+                def evaluate(self, data: Any) -> MetricResult:
+                    """Simple evaluation - returns neutral result."""
+                    return MetricResult(
+                        metric_name=self.name,
+                        value=0.5,
+                        passed=True,
+                        target=self.target_range,
+                        message=f"Proposed metric from {self.source}"
+                    )
+            
+            return ProposedMetric(metric_spec)
+        
+        except Exception as e:
+            logger.error(f"Failed to convert proposed metric: {e}")
+            return None
+    
+    def _parse_target_string(self, target_str: str) -> Tuple[tuple, str]:
+        """
+        Parse target string to range and operator.
+        
+        Examples:
+        - "< 100ms" → ((100,), "<")
+        - "> 95%" → ((0.95,), ">")
+        - "0.6 - 0.8" → ((0.6, 0.8), "range")
+        - ">= 50" → ((50,), ">=")
+        
+        Args:
+            target_str: Target string from Research Agent
+        
+        Returns:
+            Tuple of (target_range, target_operator)
+        """
+        target_str = target_str.strip()
+        
+        # Remove units (ms, %, fps, etc.)
+        for unit in ['ms', '%', 'fps', 's', 'MB', 'GB']:
+            target_str = target_str.replace(unit, '').strip()
+        
+        # Check for range (e.g., "0.6 - 0.8")
+        if '-' in target_str and not target_str.startswith('-'):
+            parts = target_str.split('-')
+            if len(parts) == 2:
+                try:
+                    min_val = float(parts[0].strip())
+                    max_val = float(parts[1].strip())
+                    return ((min_val, max_val), "range")
+                except ValueError:
+                    pass
+        
+        # Check for operators
+        for op in ['>=', '<=', '>', '<', '==']:
+            if op in target_str:
+                try:
+                    value_str = target_str.replace(op, '').strip()
+                    value = float(value_str)
+                    return ((value,), op)
+                except ValueError:
+                    pass
+        
+        # Default: try to parse as single number with > operator
+        try:
+            value = float(target_str)
+            return ((value,), ">")
+        except ValueError:
+            # Fallback
+            return ((0.5,), ">")

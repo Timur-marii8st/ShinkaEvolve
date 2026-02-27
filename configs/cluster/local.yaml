@@ -4,3 +4,5 @@ job_config:
   
 evo_config:
   job_type: "local"
+  # Local host execution is dangerous for untrusted/generated code.
+  dangerous_allow_host_execution: true

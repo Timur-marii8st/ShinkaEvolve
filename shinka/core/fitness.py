@@ -16,12 +16,13 @@ logger = logging.getLogger(__name__)
 class FitnessWeights:
     """Weights for fitness components."""
     
-    test_pass_rate: float = 0.3
-    test_improvement: float = 0.2
-    code_coverage: float = 0.1
-    syntax_valid: float = 0.1
-    complexity_penalty: float = 0.1
-    quality_metrics: float = 0.2  # NEW: Quality metrics from Architect
+    test_pass_rate: float = 0.25
+    test_improvement: float = 0.15
+    code_coverage: float = 0.10
+    syntax_valid: float = 0.10
+    complexity_penalty: float = 0.10
+    quality_metrics: float = 0.10  # Quality metrics from Architect
+    visual_vlm_metrics: float = 0.20  # NEW: VLM-based visual quality
     
     def __post_init__(self):
         """Validate weights sum to 1.0."""
@@ -31,7 +32,8 @@ class FitnessWeights:
             self.code_coverage +
             self.syntax_valid +
             self.complexity_penalty +
-            self.quality_metrics
+            self.quality_metrics +
+            self.visual_vlm_metrics
         )
         if abs(total - 1.0) > 0.01:
             logger.warning(f"Fitness weights sum to {total}, not 1.0. Normalizing...")
@@ -42,6 +44,7 @@ class FitnessWeights:
             self.syntax_valid /= total
             self.complexity_penalty /= total
             self.quality_metrics /= total
+            self.visual_vlm_metrics /= total
     
     def redistribute_if_missing(self, missing_components: list) -> 'FitnessWeights':
         """
@@ -59,7 +62,8 @@ class FitnessWeights:
             'code_coverage': self.code_coverage,
             'syntax_valid': self.syntax_valid,
             'complexity_penalty': self.complexity_penalty,
-            'quality_metrics': self.quality_metrics
+            'quality_metrics': self.quality_metrics,
+            'visual_vlm_metrics': self.visual_vlm_metrics
         }
         
         # Calculate total weight of missing components
@@ -89,7 +93,8 @@ class FitnessComponents:
     code_coverage: float = 0.0
     syntax_valid: float = 1.0  # Default to valid
     complexity_penalty: float = 0.0
-    quality_metrics: float = 0.0  # NEW: Quality metrics score
+    quality_metrics: float = 0.0  # Quality metrics score
+    visual_vlm_metrics: float = 0.0  # NEW: VLM visual quality score
     
     # Metadata
     tests_passed: int = 0
@@ -99,9 +104,12 @@ class FitnessComponents:
     coverage_branch: float = 0.0
     syntax_errors: int = 0
     complexity_score: float = 0.0
-    metrics_passed: int = 0  # NEW
-    metrics_total: int = 0  # NEW
-    metrics_details: Dict[str, Any] = field(default_factory=dict)  # NEW
+    metrics_passed: int = 0
+    metrics_total: int = 0
+    metrics_details: Dict[str, Any] = field(default_factory=dict)
+    vlm_score: float = 0.0  # NEW: VLM overall score (0-10)
+    vlm_details: Dict[str, Any] = field(default_factory=dict)  # NEW: VLM detailed results
+    vlm_error: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
@@ -112,7 +120,8 @@ class FitnessComponents:
                 'code_coverage': self.code_coverage,
                 'syntax_valid': self.syntax_valid,
                 'complexity_penalty': self.complexity_penalty,
-                'quality_metrics': self.quality_metrics
+                'quality_metrics': self.quality_metrics,
+                'visual_vlm_metrics': self.visual_vlm_metrics
             },
             'metadata': {
                 'tests_passed': self.tests_passed,
@@ -124,7 +133,10 @@ class FitnessComponents:
                 'complexity_score': self.complexity_score,
                 'metrics_passed': self.metrics_passed,
                 'metrics_total': self.metrics_total,
-                'metrics_details': self.metrics_details
+                'metrics_details': self.metrics_details,
+                'vlm_score': self.vlm_score,
+                'vlm_details': self.vlm_details,
+                'vlm_error': self.vlm_error,
             }
         }
 
@@ -143,7 +155,8 @@ class FitnessCalculator:
         self,
         weights: Optional[FitnessWeights] = None,
         complexity_threshold: float = 10.0,  # Cyclomatic complexity threshold
-        enable_coverage: bool = True
+        enable_coverage: bool = True,
+        visual_fail_as_zero: bool = True,
     ):
         """
         Initialize fitness calculator.
@@ -156,6 +169,7 @@ class FitnessCalculator:
         self.weights = weights or FitnessWeights()
         self.complexity_threshold = complexity_threshold
         self.enable_coverage = enable_coverage
+        self.visual_fail_as_zero = visual_fail_as_zero
     
     def calculate(
         self,
@@ -163,7 +177,8 @@ class FitnessCalculator:
         parent_test_results: Optional[Dict[str, Any]] = None,
         code_metrics: Optional[Dict[str, Any]] = None,
         coverage_data: Optional[Dict[str, Any]] = None,
-        quality_metrics_results: Optional[Dict[str, Any]] = None
+        quality_metrics_results: Optional[Dict[str, Any]] = None,
+        visual_vlm_results: Optional[Dict[str, Any]] = None
     ) -> Tuple[float, FitnessComponents]:
         """
         Calculate multi-component fitness.
@@ -174,6 +189,7 @@ class FitnessCalculator:
             code_metrics: Code quality metrics (complexity, etc.)
             coverage_data: Code coverage data
             quality_metrics_results: Quality metrics from Architect Agent
+            visual_vlm_results: VLM visual testing results
             
         Returns:
             Tuple of (combined_fitness, components)
@@ -284,6 +300,27 @@ class FitnessCalculator:
         else:
             missing_components.append('quality_metrics')
         
+        # 7. Visual VLM Metrics (NEW)
+        if visual_vlm_results is not None:
+            vlm_score = self._calculate_vlm_score(visual_vlm_results)
+            components.visual_vlm_metrics = vlm_score
+            overall_scores = visual_vlm_results.get('overall_scores') or {}
+            components.vlm_score = overall_scores.get('average', 0.0)
+            components.vlm_details = {
+                'desktop_avg': overall_scores.get('desktop_avg', 0.0),
+                'responsive_avg': overall_scores.get('responsive_avg', 0.0),
+                'button_success_rate': overall_scores.get('button_success_rate', 0.0),
+                'pages_tested': overall_scores.get('pages_tested', 0),
+                'pages_failed': overall_scores.get('pages_failed', 0),
+            }
+            components.vlm_error = visual_vlm_results.get('error')
+        else:
+            components.visual_vlm_metrics = 0.0
+            components.vlm_score = 0.0
+            components.vlm_error = "missing_visual_vlm_results"
+            if not self.visual_fail_as_zero:
+                missing_components.append('visual_vlm_metrics')
+        
         # Redistribute weights if components are missing
         effective_weights = self.weights
         if missing_components:
@@ -297,13 +334,42 @@ class FitnessCalculator:
             components.code_coverage * effective_weights.code_coverage +
             components.syntax_valid * effective_weights.syntax_valid +
             components.complexity_penalty * effective_weights.complexity_penalty +
-            components.quality_metrics * effective_weights.quality_metrics
+            components.quality_metrics * effective_weights.quality_metrics +
+            components.visual_vlm_metrics * effective_weights.visual_vlm_metrics
         )
         
         # Ensure fitness is in [0, 1]
         combined_fitness = max(0.0, min(1.0, combined_fitness))
         
         return combined_fitness, components
+    
+    def _calculate_vlm_score(self, visual_vlm_results: Dict[str, Any]) -> float:
+        """
+        Calculate normalized VLM score from visual testing results.
+        
+        Args:
+            visual_vlm_results: VLM visual testing results
+        
+        Returns:
+            Normalized score 0.0-1.0
+        """
+        try:
+            # Get overall score (0-10 scale)
+            overall_score = visual_vlm_results.get('overall_scores', {}).get('average', 0.0)
+            
+            # Normalize to 0-1
+            normalized = overall_score / 10.0
+            
+            # Ensure in valid range
+            normalized = max(0.0, min(1.0, normalized))
+            
+            logger.info(f"VLM score: {overall_score:.1f}/10 (normalized: {normalized:.3f})")
+            
+            return normalized
+        
+        except Exception as e:
+            logger.error(f"Failed to calculate VLM score: {e}")
+            return 0.0
     
     def calculate_from_test_output(
         self,
@@ -354,7 +420,9 @@ def calculate_fitness(
     code_metrics: Optional[Dict[str, Any]] = None,
     coverage_data: Optional[Dict[str, Any]] = None,
     quality_metrics_results: Optional[Dict[str, Any]] = None,
-    weights: Optional[FitnessWeights] = None
+    visual_vlm_results: Optional[Dict[str, Any]] = None,
+    weights: Optional[FitnessWeights] = None,
+    visual_fail_as_zero: bool = True,
 ) -> Tuple[float, Dict[str, Any]]:
     """
     Convenience function to calculate fitness.
@@ -365,17 +433,22 @@ def calculate_fitness(
         code_metrics: Code quality metrics
         coverage_data: Coverage data
         quality_metrics_results: Quality metrics results
+        visual_vlm_results: VLM visual testing results
         weights: Custom weights
         
     Returns:
         Tuple of (fitness_score, components_dict)
     """
-    calculator = FitnessCalculator(weights=weights)
+    calculator = FitnessCalculator(
+        weights=weights,
+        visual_fail_as_zero=visual_fail_as_zero,
+    )
     fitness, components = calculator.calculate(
         test_results=test_results,
         parent_test_results=parent_test_results,
         code_metrics=code_metrics,
         coverage_data=coverage_data,
-        quality_metrics_results=quality_metrics_results
+        quality_metrics_results=quality_metrics_results,
+        visual_vlm_results=visual_vlm_results
     )
     return fitness, components.to_dict()

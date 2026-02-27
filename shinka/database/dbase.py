@@ -1117,18 +1117,24 @@ class ProgramDatabase:
         return best_overall
 
     @db_retry()
-    def get_all_programs(self) -> List[Program]:
-        """Get all programs from the database."""
+    def get_all_programs(
+        self, limit: Optional[int] = None, offset: int = 0
+    ) -> List[Program]:
+        """Get programs from the database, optionally paginated."""
         if not self.cursor:
             raise ConnectionError("DB not connected.")
-        self.cursor.execute(
-            """
+        base_query = """
             SELECT p.*,
                    CASE WHEN a.program_id IS NOT NULL THEN 1 ELSE 0 END as in_archive
             FROM programs p
             LEFT JOIN archive a ON p.id = a.program_id
-            """
-        )
+            ORDER BY p.generation ASC, p.timestamp ASC
+        """
+        params: List[Any] = []
+        if limit is not None:
+            base_query += " LIMIT ? OFFSET ?"
+            params.extend([limit, max(0, offset)])
+        self.cursor.execute(base_query, tuple(params))
         rows = self.cursor.fetchall()
         programs = [self._program_from_row(row) for row in rows]
         # Filter out any None values that might result from row processing errors

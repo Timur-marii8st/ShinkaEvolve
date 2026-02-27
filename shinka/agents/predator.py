@@ -16,7 +16,9 @@ logger = logging.getLogger(__name__)
 @dataclass
 class TestSuite:
     """Represents a generated test suite."""
-    
+
+    __test__ = False  # Prevent pytest from collecting this dataclass as a test class
+
     name: str
     description: str
     test_code: str
@@ -237,14 +239,51 @@ class PredatorAgent:
         language: str,
         framework: str
     ) -> str:
-        """Generate unit tests."""
-        
+        """Generate unit tests, using LLM when available."""
+        if self.llm_client:
+            llm_code = self._generate_tests_via_llm(requirements, edge_cases, language, framework)
+            if llm_code:
+                return llm_code
+
         if language.lower() == "python":
             return self._generate_python_unit_tests(requirements, edge_cases)
         elif language.lower() in ["javascript", "typescript"]:
             return self._generate_js_unit_tests(requirements, edge_cases)
         else:
-            return f"// Unit tests for {language}\n// TODO: Implement tests\n"
+            return f"// Unit tests for {language}\n// No LLM available — add tests manually\n"
+
+    def _generate_tests_via_llm(
+        self,
+        requirements: List[Dict[str, Any]],
+        edge_cases: List[Dict[str, Any]],
+        language: str,
+        framework: str,
+    ) -> Optional[str]:
+        """Ask the LLM to write real test assertions for the given requirements."""
+        req_lines = "\n".join(f"- {r['text']}" for r in requirements[:10])
+        edge_lines = "\n".join(f"- {e['case']} ({e['severity']})" for e in edge_cases[:10])
+
+        prompt = (
+            f"Write {framework} unit tests in {language} for the following requirements.\n\n"
+            f"Requirements:\n{req_lines}\n\n"
+            f"Edge cases to cover:\n{edge_lines}\n\n"
+            "Rules:\n"
+            "- Every test must have a real assertion (no `assert True`).\n"
+            "- Use `pytest.raises` or similar for error cases.\n"
+            "- Import the module under test as `from main import *`.\n"
+            "- Return ONLY the raw Python/JS code, no markdown fences.\n"
+        )
+
+        try:
+            response = self.llm_client.query(prompt, max_tokens=2000, temperature=0.3)
+            code = response.strip() if isinstance(response, str) else str(response)
+            # Sanity check: must contain at least one test function
+            if "def test_" in code or "test(" in code:
+                return code
+        except Exception as e:
+            logger.warning(f"LLM test generation failed, falling back to stubs: {e}")
+
+        return None
 
     def _generate_python_unit_tests(
         self, requirements: List[Dict[str, Any]], edge_cases: List[Dict[str, Any]]
@@ -263,7 +302,7 @@ class PredatorAgent:
         for i, req in enumerate(requirements[:5]):
             lines.append(f"def test_requirement_{i+1}():")
             lines.append(f'''    """Test: {req["text"]}"""''')
-            lines.append("    assert True  # TODO: Implement")
+            lines.append('    pytest.skip("Provide an LLM client to generate real assertions")')
             lines.append("")
         
         # Edge case tests
@@ -282,10 +321,10 @@ class PredatorAgent:
                 lines.append("    result = main_function('')")
                 lines.append("    assert result is not None")
             else:
-                lines.append("    assert True  # TODO: Implement")
-            
+                lines.append('    pytest.skip("Provide an LLM client to generate real assertions")')
+
             lines.append("")
-        
+
         # Stress test
         lines.append("def test_large_input():")
         lines.append('''    """Stress test with large input"""''')
@@ -308,8 +347,7 @@ class PredatorAgent:
         ]
         
         for i, req in enumerate(requirements[:5]):
-            lines.append(f"  test('Requirement {i+1}', () => {{")
-            lines.append("    expect(true).toBe(true); // TODO")
+            lines.append(f"  test.skip('Requirement {i+1} - provide LLM client for real assertions', () => {{")
             lines.append("  });")
         
         lines.append("});")
@@ -322,7 +360,7 @@ class PredatorAgent:
             if "null" in case_name.lower():
                 lines.append("    expect(() => mainFunction(null)).toThrow();")
             else:
-                lines.append("    expect(true).toBe(true); // TODO")
+                lines.append("    // TODO: add real assertion (provide LLM client)")
             lines.append("  });")
         
         lines.append("});")
@@ -432,8 +470,7 @@ class PredatorAgent:
             elif category == "game":
                 lines.extend(self._generate_game_metric_test(metric))
             else:
-                lines.append("    # TODO: Implement metric test")
-                lines.append("    assert True")
+                lines.append(f'    pytest.skip("No test template for category \'{category}\'")')
             
             lines.append("")
             lines.append("")

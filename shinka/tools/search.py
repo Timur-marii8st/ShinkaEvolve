@@ -63,16 +63,16 @@ class DuckDuckGoSearchTool(BaseSearchTool):
         self._available = False
         
         try:
-            from duckduckgo_search import DDGS
+            from ddgs import DDGS
             self.ddgs = DDGS()
             self._available = True
-            
+
             if self.verbose:
                 logger.info("DuckDuckGo search tool initialized")
         except ImportError:
             logger.warning(
-                "duckduckgo-search not installed. "
-                "Install with: pip install duckduckgo-search"
+                "ddgs not installed. "
+                "Install with: pip install ddgs"
             )
     
     def is_available(self) -> bool:

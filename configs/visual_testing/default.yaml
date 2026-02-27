@@ -1,0 +1,63 @@
+# Visual Testing Configuration
+
+visual_testing:
+  # Enable/disable visual testing
+  enabled: true
+  
+  # Strategy: "always", "hybrid", "final_only", "never"
+  strategy: "always"
+
+  # If visual testing fails, keep component in fitness with score=0.0
+  fail_as_zero: true
+  
+  # Hybrid strategy settings
+  hybrid:
+    # Test every K-th generation (full audit)
+    every_k_gen: 10
+    
+    # Test top-N programs by functional fitness
+    top_n: 5
+    
+    # Always test final generation
+    test_final: true
+  
+  # VLM provider: "openai", "anthropic", "google"
+  vlm_provider: "openai"
+  
+  # VLM model (null = use default)
+  vlm_model: null  # gpt-4o, claude-sonnet-4-20250514, gemini-2.0-flash-exp
+
+  # Optional explicit routes fallback when contract does not provide routes
+  routes: ["/"]
+  
+  # Testing options
+  test_buttons: true
+  test_responsive: true
+  max_buttons_per_page: 10
+  
+  # Docker settings
+  docker:
+    app_port: 3000
+    healthcheck_timeout: 60
+    healthcheck_interval: 2
+  
+  # Cost optimization
+  caching:
+    enabled: true
+    max_cache_size: 1000
+  
+  # Retry settings
+  retry:
+    max_attempts: 3
+    backoff_multiplier: 2
+    max_backoff: 10
+
+# Fitness weights (when visual testing is enabled)
+fitness_weights:
+  test_pass_rate: 0.25
+  test_improvement: 0.15
+  code_coverage: 0.10
+  syntax_valid: 0.10
+  complexity_penalty: 0.10
+  quality_metrics: 0.10
+  visual_vlm_metrics: 0.20  # VLM visual quality

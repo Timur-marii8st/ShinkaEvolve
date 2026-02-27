@@ -1,0 +1,62 @@
+version: "3.8"
+
+services:
+  # Application under test
+  app:
+    build:
+      context: ${PROJECT_DIR:-.}
+      dockerfile: Dockerfile
+    ports:
+      - "${APP_PORT:-3000}:${APP_PORT:-3000}"
+    networks:
+      - test-net
+    environment:
+      - NODE_ENV=production
+      - PORT=${APP_PORT:-3000}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${APP_PORT:-3000}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  # Visual tester
+  visual-tester:
+    build:
+      context: ..
+      dockerfile: docker/visual-tester/Dockerfile
+    environment:
+      # API Keys
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      
+      # Configuration
+      - APP_URL=http://app:${APP_PORT:-3000}
+      - ROUTES=${ROUTES:-/}
+      - VLM_PROVIDER=${VLM_PROVIDER:-openai}
+      - VLM_MODEL=${VLM_MODEL:-gpt-4o}
+      - TEST_BUTTONS=${TEST_BUTTONS:-true}
+      - TEST_RESPONSIVE=${TEST_RESPONSIVE:-true}
+      - MAX_BUTTONS_PER_PAGE=${MAX_BUTTONS_PER_PAGE:-10}
+      - HEALTHCHECK_TIMEOUT=${HEALTHCHECK_TIMEOUT:-60}
+      - HEALTHCHECK_INTERVAL=${HEALTHCHECK_INTERVAL:-2}
+      
+      # Display
+      - DISPLAY=:99
+    depends_on:
+      app:
+        condition: service_healthy
+    volumes:
+      # Mount artifacts directory
+      - ${ARTIFACTS_DIR:-./artifacts}:/app/artifacts
+      # Mount shinka package for development
+      - ../shinka:/app/shinka:ro
+    networks:
+      - test-net
+    restart: "no"
+
+networks:
+  test-net:
+    driver: bridge

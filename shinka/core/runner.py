@@ -1,6 +1,7 @@
 import shutil
 import uuid
 import time
+import asyncio
 import logging
 import yaml
 from rich.logging import RichHandler
@@ -33,10 +34,18 @@ from shinka.core.novelty_judge import NoveltyJudge
 from shinka.core.ensemble_judge import EnsembleNoveltyJudge, VotingStrategy
 from shinka.logo import print_gradient_logo
 
+logger = logging.getLogger(__name__)
+
 # Project mode imports (Evo-Software-Factory)
 try:
-    from shinka.agents import ResearchAgent, OpenHandsDeveloper, PredatorAgent
+    from shinka.agents import (
+        ResearchAgent,
+        OpenHandsDeveloper,
+        PredatorAgent,
+        ArchitectAgent,
+    )
     from shinka.utils import GitManager
+    from shinka.core.project_orchestrator import ProjectOrchestrator
     AGENTS_AVAILABLE = True
 except ImportError:
     AGENTS_AVAILABLE = False
@@ -46,6 +55,15 @@ except ImportError:
     )
 
 FOLDER_PREFIX = "gen"
+SENSITIVE_FIELD_MARKERS = (
+    "api_key",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+)
 
 
 @dataclass
@@ -90,6 +108,19 @@ class EvolutionConfig:
     agent_llm_config: dict = field(default_factory=lambda: {})  # Config for agent LLM
     project_language: str = "python"  # Language for project mode
     project_domain: Optional[str] = None  # Domain for research agent (web, ml, cli, library)
+    use_visual_testing: bool = True  # Enable visual testing in project mode flows
+    visual_testing_strategy: str = "always"  # always, hybrid, final_only, never
+    visual_vlm_provider: str = "openai"
+    visual_vlm_model: Optional[str] = None
+    visual_test_buttons: bool = True
+    visual_test_responsive: bool = True
+    visual_max_buttons_per_page: int = 10
+    visual_app_port: int = 3000
+    visual_healthcheck_timeout: int = 60
+    visual_healthcheck_interval: int = 2
+    visual_fail_as_zero: bool = True
+    visual_default_routes: List[str] = field(default_factory=lambda: ["/"])
+    dangerous_allow_host_execution: bool = False
 
 
 @dataclass
@@ -111,8 +142,25 @@ class RunningJob:
     novelty_cost: float = 0.0
 
 
-# Set up logging
-logger = logging.getLogger(__name__)
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(marker in lowered for marker in SENSITIVE_FIELD_MARKERS)
+
+
+def _redact_sensitive_values(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if _is_sensitive_key(str(k)):
+                out[k] = "***REDACTED***"
+            else:
+                out[k] = _redact_sensitive_values(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_sensitive_values(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_sensitive_values(v) for v in obj)
+    return obj
 
 
 class EvolutionRunner:
@@ -185,6 +233,16 @@ class EvolutionRunner:
             raise ValueError("Invalid llm_dynamic_selection")
 
         # Initialize database and scheduler
+        if (
+            evo_config.job_type == "local"
+            and not evo_config.dangerous_allow_host_execution
+        ):
+            raise ValueError(
+                "Refusing host execution with job_type='local'. "
+                "Set evo_config.dangerous_allow_host_execution=true only in a "
+                "trusted, isolated environment."
+            )
+
         db_config.db_path = str(db_path)
         # Pass embedding_model as-is (can be None to disable embeddings)
         self.db = ProgramDatabase(
@@ -290,8 +348,10 @@ class EvolutionRunner:
         # Initialize project mode agents (Evo-Software-Factory)
         self.git_manager: Optional[GitManager] = None
         self.research_agent: Optional[ResearchAgent] = None
+        self.architect_agent: Optional[ArchitectAgent] = None
         self.developer_agent: Optional[OpenHandsDeveloper] = None
         self.predator_agent: Optional[PredatorAgent] = None
+        self.project_orchestrator: Optional[ProjectOrchestrator] = None
         
         if evo_config.project_mode:
             if not AGENTS_AVAILABLE:
@@ -312,6 +372,12 @@ class EvolutionRunner:
                     verbose=verbose
                 )
                 logger.info("Research Agent initialized")
+
+            # Initialize Architect Agent (optional, used by ProjectOrchestrator)
+            self.architect_agent = ArchitectAgent(
+                llm_client=self.llm if evo_config.agent_llm_config.get("use_main_llm") else None,
+            )
+            logger.info("Architect Agent initialized")
             
             # Initialize Developer Agent if enabled
             if evo_config.use_openhands_agent:
@@ -328,6 +394,30 @@ class EvolutionRunner:
                     verbose=verbose
                 )
                 logger.info("Predator Agent initialized")
+
+            self.project_orchestrator = ProjectOrchestrator(
+                git_manager=self.git_manager,
+                research_agent=self.research_agent,
+                architect_agent=self.architect_agent,
+                developer_agent=self.developer_agent,
+                predator_agent=self.predator_agent,
+                results_dir=str(self.results_dir),
+                use_quality_metrics=True,
+                use_visual_testing=evo_config.use_visual_testing,
+                visual_testing_strategy=evo_config.visual_testing_strategy,
+                vlm_provider=evo_config.visual_vlm_provider,
+                vlm_model=evo_config.visual_vlm_model,
+                visual_test_buttons=evo_config.visual_test_buttons,
+                visual_test_responsive=evo_config.visual_test_responsive,
+                visual_max_buttons_per_page=evo_config.visual_max_buttons_per_page,
+                visual_app_port=evo_config.visual_app_port,
+                visual_healthcheck_timeout=evo_config.visual_healthcheck_timeout,
+                visual_healthcheck_interval=evo_config.visual_healthcheck_interval,
+                visual_fail_as_zero=evo_config.visual_fail_as_zero,
+                visual_default_routes=evo_config.visual_default_routes,
+                verbose=verbose,
+            )
+            logger.info("Project Orchestrator initialized")
             
             logger.info("Project mode agents initialized successfully")
 
@@ -390,6 +480,7 @@ class EvolutionRunner:
             "timestamp": datetime.now().isoformat(),
             "results_directory": str(self.results_dir),
         }
+        config_data = _redact_sensitive_values(config_data)
 
         config_path = Path(self.results_dir) / "experiment_config.yaml"
         config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -953,12 +1044,14 @@ class EvolutionRunner:
         public_metrics = metrics_val.get("public", {})
         private_metrics = metrics_val.get("private", {})
         text_feedback = metrics_val.get("text_feedback", "")
+        original_combined_score = combined_score
 
         # Project mode: extract git info from metadata
         repo_path = None
         git_branch = None
         git_commit = None
         artifacts = {}
+        parent_program = self.db.get(job.parent_id) if job.parent_id else None
         
         if self.evo_config.project_mode and job.meta_patch_data:
             git_commit = job.meta_patch_data.get("git_commit")
@@ -966,16 +1059,48 @@ class EvolutionRunner:
             repo_path = f"{self.results_dir}/{FOLDER_PREFIX}_{job.generation}/project"
             
             # Get parent artifacts
-            if job.parent_id:
-                parent = self.db.get(job.parent_id)
-                if parent and parent.artifacts:
-                    artifacts = parent.artifacts.copy()
+            if parent_program and parent_program.artifacts:
+                artifacts = parent_program.artifacts.copy()
             
             # Update artifacts with new info
             if "dev_log" in job.meta_patch_data:
                 artifacts["dev_log"] = job.meta_patch_data["dev_log"]
             if "modified_files" in job.meta_patch_data:
                 artifacts["modified_files"] = job.meta_patch_data["modified_files"]
+            if job.meta_patch_data.get("visual_testing") is not None:
+                artifacts["visual_testing"] = job.meta_patch_data["visual_testing"]
+
+        visual_vlm_score = None
+        if job.meta_patch_data and job.meta_patch_data.get("visual_testing"):
+            visual_vlm_score = (
+                job.meta_patch_data["visual_testing"]
+                .get("overall_scores", {})
+                .get("average")
+            )
+
+        # Recompute fitness in project mode so visual testing always influences score.
+        if self.evo_config.project_mode:
+            visual_vlm_results = None
+            if job.meta_patch_data:
+                visual_vlm_results = job.meta_patch_data.get("visual_testing")
+
+            recomputed = self._recompute_project_fitness(
+                metrics_val=metrics_val,
+                correct_val=correct_val,
+                parent_program=parent_program,
+                visual_vlm_results=visual_vlm_results,
+            )
+            if recomputed:
+                combined_score = recomputed["fitness"]
+                private_metrics = private_metrics or {}
+                private_metrics["fitness_components"] = recomputed["components"]
+                private_metrics["original_combined_score"] = original_combined_score
+                if self.verbose:
+                    logger.info(
+                        "Project fitness recomputed in runner: "
+                        f"original={original_combined_score:.4f}, "
+                        f"recomputed={combined_score:.4f}"
+                    )
 
         # Add the program to the database
         db_program = Program(
@@ -1005,6 +1130,7 @@ class EvolutionRunner:
                 "novelty_cost": n_cost,
                 "stdout_log": stdout_log,
                 "stderr_log": stderr_log,
+                "visual_vlm_score": visual_vlm_score,
             },
         )
         self.db.add(db_program, verbose=True)
@@ -1054,7 +1180,7 @@ class EvolutionRunner:
                 parent = (
                     self.db.get(db_program.parent_id) if db_program.parent_id else None
                 )
-                baseline = parent.combined_score if parent else None
+                baseline = parent_program.combined_score if parent_program else None
                 reward = db_program.combined_score if correct_val else None
                 model_name = db_program.metadata["model_name"]
                 result = self.llm_selection.update(
@@ -1084,6 +1210,81 @@ class EvolutionRunner:
 
         # Save meta memory state after each job completion
         self._save_meta_memory()
+
+    def _recompute_project_fitness(
+        self,
+        metrics_val: dict,
+        correct_val: bool,
+        parent_program: Optional[Program],
+        visual_vlm_results: Optional[dict],
+    ) -> Optional[dict]:
+        """
+        Recompute project-mode fitness using FitnessCalculator.
+
+        Returns:
+            dict {"fitness": float, "components": dict} or None on failure.
+        """
+        if not self.project_orchestrator:
+            return None
+
+        calculator = self.project_orchestrator.fitness_calculator
+
+        try:
+            # Prefer explicit test result payload from evaluator.
+            test_results = metrics_val.get("test_results")
+            if not isinstance(test_results, dict):
+                passed = metrics_val.get("tests_passed")
+                total = metrics_val.get("tests_total")
+
+                # Fallback: binary signal if evaluator doesn't provide test counts.
+                if passed is None or total is None:
+                    passed = 1 if correct_val else 0
+                    total = 1
+
+                passed = int(passed)
+                total = max(int(total), 1)
+                failed = max(total - passed, 0)
+                test_results = {"passed": passed, "failed": failed, "total": total}
+
+            parent_test_results = None
+            if parent_program and parent_program.artifacts:
+                parent_test_results = parent_program.artifacts.get("test_results")
+                if not isinstance(parent_test_results, dict):
+                    parent_test_results = None
+
+            coverage_data = metrics_val.get("coverage_data")
+            if not isinstance(coverage_data, dict):
+                coverage_data = metrics_val.get("coverage")
+            if isinstance(coverage_data, (int, float)):
+                coverage_data = {
+                    "line_coverage": float(coverage_data),
+                    "branch_coverage": float(coverage_data),
+                }
+            if not isinstance(coverage_data, dict):
+                coverage_data = None
+
+            code_metrics = metrics_val.get("code_metrics")
+            if not isinstance(code_metrics, dict):
+                code_metrics = None
+
+            quality_metrics_results = metrics_val.get("quality_metrics_results")
+            if not isinstance(quality_metrics_results, dict):
+                quality_metrics_results = metrics_val.get("quality_metrics")
+            if not isinstance(quality_metrics_results, dict):
+                quality_metrics_results = None
+
+            fitness, components = calculator.calculate(
+                test_results=test_results,
+                parent_test_results=parent_test_results,
+                code_metrics=code_metrics,
+                coverage_data=coverage_data,
+                quality_metrics_results=quality_metrics_results,
+                visual_vlm_results=visual_vlm_results,
+            )
+            return {"fitness": fitness, "components": components.to_dict()}
+        except Exception as exc:
+            logger.warning(f"Project fitness recomputation failed: {exc}")
+            return None
 
     def _update_best_solution(self):
         """Checks and updates the best program."""
@@ -1593,10 +1794,42 @@ class EvolutionRunner:
         
         api_costs = 0.0
         artifacts = {}
+        current_commit = None
+        bootstrap_via_orchestrator = False
+        
+        if self.project_orchestrator:
+            logger.info("Step 1: Bootstrapping Generation 0 via ProjectOrchestrator...")
+            project_idea = self.evo_config.agent_llm_config.get(
+                "project_idea",
+                "Create a software project",
+            )
+            init_result = self.project_orchestrator.initialize_generation_zero(
+                project_idea=project_idea,
+                project_language=self.evo_config.project_language,
+                project_domain=self.evo_config.project_domain,
+                template_path=self.evo_config.project_template_path,
+            )
+            if not init_result.success or not init_result.new_program:
+                raise ValueError(
+                    f"ProjectOrchestrator initialization failed: {init_result.error_message}"
+                )
+            bootstrap_via_orchestrator = True
+            repo_path = init_result.new_program.repo_path or repo_path
+            prd_content = init_result.prd
+            artifacts = init_result.new_program.artifacts.copy()
+            current_commit = init_result.new_program.git_commit
+            logger.info(
+                f"ProjectOrchestrator bootstrap complete. Repo: {repo_path}, "
+                f"commit: {current_commit}"
+            )
         
         # Step 1: Research Agent - Generate PRD
-        prd_content = None
-        if self.evo_config.use_research_agent and self.research_agent:
+        prd_content = None if not bootstrap_via_orchestrator else prd_content
+        if (
+            not bootstrap_via_orchestrator
+            and self.evo_config.use_research_agent
+            and self.research_agent
+        ):
             logger.info("Step 1: Generating PRD with Research Agent...")
             
             # Get project idea from config or use default
@@ -1626,12 +1859,13 @@ class EvolutionRunner:
                 prd_content = "# Project Requirements\n\nImplement core functionality."
         
         # Step 2: Setup project template
-        logger.info("Step 2: Setting up project template...")
-        if self.evo_config.project_template_path:
+        if not bootstrap_via_orchestrator:
+            logger.info("Step 2: Setting up project template...")
+        if not bootstrap_via_orchestrator and self.evo_config.project_template_path:
             # Copy existing template
             logger.info(f"Copying template from {self.evo_config.project_template_path}")
             shutil.copytree(self.evo_config.project_template_path, repo_path)
-        else:
+        elif not bootstrap_via_orchestrator:
             # Create minimal template
             logger.info("Creating minimal project template...")
             Path(repo_path).mkdir(parents=True, exist_ok=True)
@@ -1648,16 +1882,18 @@ class EvolutionRunner:
                 )
         
         # Step 3: Initialize git repository
-        logger.info("Step 3: Initializing git repository...")
-        self.git_manager.init_repository(repo_path)
-        
-        # Initial commit
-        initial_commit = self.git_manager.commit_changes(
-            repo_path,
-            message="Generation 0: Initial project setup",
-            allow_empty=True
-        )
-        logger.info(f"Initial commit: {initial_commit}")
+        if not bootstrap_via_orchestrator:
+            logger.info("Step 3: Initializing git repository...")
+            self.git_manager.init_repository(repo_path)
+            
+            # Initial commit
+            initial_commit = self.git_manager.commit_changes(
+                repo_path,
+                message="Generation 0: Initial project setup",
+                allow_empty=True
+            )
+            current_commit = initial_commit
+            logger.info(f"Initial commit: {initial_commit}")
         
         # Step 4: Developer Agent - Implement features
         if self.evo_config.use_openhands_agent and self.developer_agent:
@@ -1766,7 +2002,7 @@ class EvolutionRunner:
         text_feedback = metrics_val.get("text_feedback", "")
         
         # Get current commit
-        current_commit = self.git_manager.get_current_commit(repo_path)
+        current_commit = current_commit or self.git_manager.get_current_commit(repo_path)
         
         # Create program entry
         db_program = Program(
@@ -1928,6 +2164,37 @@ class EvolutionRunner:
                     parent_program.git_commit,
                     commit_hash
                 )
+
+                visual_vlm_results = None
+                if (
+                    self.project_orchestrator
+                    and self.evo_config.use_visual_testing
+                    and self.project_orchestrator._should_run_visual_testing(
+                        generation, parent_program
+                    )
+                ):
+                    temp_program = Program(
+                        id=f"gen_{generation}_temp",
+                        code="",
+                        generation=generation,
+                        repo_path=repo_path,
+                        artifacts=(parent_program.artifacts or {}).copy(),
+                    )
+                    try:
+                        visual_vlm_results = asyncio.run(
+                            self.project_orchestrator._run_visual_testing(
+                                program=temp_program,
+                                generation=generation,
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Visual testing failed in runner: {exc}")
+                        if self.project_orchestrator.visual_fail_as_zero:
+                            visual_vlm_results = (
+                                self.project_orchestrator._build_failed_visual_result(
+                                    str(exc)
+                                )
+                            )
                 
                 meta_data = {
                     "patch_type": "agent_mutation",
@@ -1940,6 +2207,7 @@ class EvolutionRunner:
                     "dev_log": dev_result.conversation_log,
                     "git_commit": commit_hash,
                     "git_branch": branch_name,
+                    "visual_testing": visual_vlm_results,
                 }
                 
                 return code_diff, meta_data, len(dev_result.modified_files)

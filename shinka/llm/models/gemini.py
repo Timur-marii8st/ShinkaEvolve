@@ -39,6 +39,8 @@ def query_gemini(
     **kwargs,
 ) -> QueryResult:
     """Query Gemini model."""
+    request_kwargs = dict(kwargs)
+    request_kwargs.setdefault("timeout", 120)
     new_msg_history = msg_history + [{"role": "user", "content": msg}]
     if output_model is None:
         response = client.chat.completions.create(
@@ -47,7 +49,7 @@ def query_gemini(
                 {"role": "system", "content": system_msg},
                 *new_msg_history,
             ],
-            **kwargs,
+            **request_kwargs,
         )
         try:
             text = response.choices[0].message.content
@@ -64,14 +66,11 @@ def query_gemini(
 
     thought = thought_match.group(1) if thought_match else ""
 
-    content_match = re.search(
-        r"<thought>(.*?)</thought>", response.choices[0].message.content, re.DOTALL
-    )
-    if content_match:
+    if thought_match:
         # Extract everything before and after the <thought> tag as content
         content = (
-            response.choices[0].message.content[: content_match.start()]
-            + response.choices[0].message.content[content_match.end() :]
+            response.choices[0].message.content[: thought_match.start()]
+            + response.choices[0].message.content[thought_match.end() :]
         ).strip()
     else:
         content = response.choices[0].message.content
@@ -85,7 +84,7 @@ def query_gemini(
         system_msg=system_msg,
         new_msg_history=new_msg_history,
         model_name=model,
-        kwargs=kwargs,
+        kwargs=request_kwargs,
         input_tokens=response.usage.prompt_tokens,
         output_tokens=output_tokens,
         cost=input_cost + output_cost,

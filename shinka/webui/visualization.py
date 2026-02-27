@@ -55,7 +55,9 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/get_programs" and "db_path" in query:
             db_path = query["db_path"][0]
-            return self.handle_get_programs(db_path)
+            limit = query.get("limit", [None])[0]
+            offset = query.get("offset", ["0"])[0]
+            return self.handle_get_programs(db_path, limit=limit, offset=offset)
 
         if path == "/get_meta_files" and "db_path" in query:
             db_path = query["db_path"][0]
@@ -156,7 +158,31 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         return db_path
 
-    def handle_get_programs(self, db_path: str):
+    def _resolve_safe_db_path(self, db_path: str) -> Optional[str]:
+        """
+        Resolve user-supplied db_path relative to search_root and ensure it
+        cannot escape via path traversal.
+        """
+        actual_db_path = self._get_actual_db_path(db_path)
+        base_root = Path(self.search_root).resolve()
+        candidate = (base_root / actual_db_path).resolve()
+        if base_root != candidate and base_root not in candidate.parents:
+            return None
+        if not candidate.exists() or not candidate.is_file():
+            return None
+        if candidate.suffix.lower() not in {".db", ".sqlite"}:
+            return None
+        return str(candidate)
+
+    def _parse_generation(self, generation: str) -> Optional[int]:
+        """Strictly parse generation as a non-negative integer."""
+        if not re.fullmatch(r"\d+", generation):
+            return None
+        return int(generation)
+
+    def handle_get_programs(
+        self, db_path: str, limit: Optional[str] = None, offset: str = "0"
+    ):
         """Fetch all programs from a given database file."""
         print(f"[SERVER] Fetching programs from DB: {db_path}")
 
@@ -173,11 +199,24 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
         # Construct absolute path to the database from search root using actual path
-        abs_db_path = os.path.join(self.search_root, actual_db_path)
+        abs_db_path = self._resolve_safe_db_path(db_path)
+        if abs_db_path is None:
+            self.send_error(403, "Access denied")
+            return
         print(f"[SERVER] Absolute DB path: {abs_db_path} (from {db_path})")
 
         if not os.path.exists(abs_db_path):
             self.send_error(404, f"Database file not found: {actual_db_path}")
+            return
+
+        parsed_limit: Optional[int] = None
+        parsed_offset = 0
+        try:
+            if limit is not None:
+                parsed_limit = max(1, int(limit))
+            parsed_offset = max(0, int(offset))
+        except ValueError:
+            self.send_error(400, "Invalid pagination parameters")
             return
 
         # Retry logic for the reader with improved WAL mode support
@@ -196,7 +235,10 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
                     )  # 10 second timeout
                     db.cursor.execute("PRAGMA journal_mode = WAL;")  # Ensure WAL mode
 
-                programs = db.get_all_programs()
+                programs = db.get_all_programs(
+                    limit=parsed_limit,
+                    offset=parsed_offset,
+                )
 
                 # Convert Program objects to dicts for JSON
                 programs_dict = [p.to_dict() for p in programs]
@@ -260,7 +302,10 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
         actual_db_path = self._get_actual_db_path(db_path)
 
         # Get the directory containing the database file
-        abs_db_path = os.path.join(self.search_root, actual_db_path)
+        abs_db_path = self._resolve_safe_db_path(db_path)
+        if abs_db_path is None:
+            self.send_error(403, "Access denied")
+            return
         db_dir = os.path.dirname(abs_db_path)
 
         if not os.path.exists(db_dir):
@@ -304,15 +349,23 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
             f"generation: {generation}"
         )
 
+        parsed_generation = self._parse_generation(generation)
+        if parsed_generation is None:
+            self.send_error(400, "Invalid generation value")
+            return
+
         # Get the actual database path
         actual_db_path = self._get_actual_db_path(db_path)
 
         # Get the directory containing the database file
-        abs_db_path = os.path.join(self.search_root, actual_db_path)
+        abs_db_path = self._resolve_safe_db_path(db_path)
+        if abs_db_path is None:
+            self.send_error(403, "Access denied")
+            return
         db_dir = os.path.dirname(abs_db_path)
 
         # Construct the meta file path
-        meta_filename = f"meta_{generation}.txt"
+        meta_filename = f"meta_{parsed_generation}.txt"
         meta_file_path = os.path.join(db_dir, meta_filename)
 
         if not os.path.exists(meta_file_path):
@@ -324,7 +377,7 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
                 content = f.read()
 
             response_data = {
-                "generation": int(generation),
+                "generation": parsed_generation,
                 "filename": meta_filename,
                 "content": content,
             }
@@ -344,15 +397,23 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
             f"[SERVER] PDF download request for DB: {db_path}, generation: {generation}"
         )
 
+        parsed_generation = self._parse_generation(generation)
+        if parsed_generation is None:
+            self.send_error(400, "Invalid generation value")
+            return
+
         # Get the actual database path
         actual_db_path = self._get_actual_db_path(db_path)
 
         # Get the directory containing the database file
-        abs_db_path = os.path.join(self.search_root, actual_db_path)
+        abs_db_path = self._resolve_safe_db_path(db_path)
+        if abs_db_path is None:
+            self.send_error(403, "Access denied")
+            return
         db_dir = os.path.dirname(abs_db_path)
 
         # Construct the meta file path
-        meta_filename = f"meta_{generation}.txt"
+        meta_filename = f"meta_{parsed_generation}.txt"
         meta_file_path = os.path.join(db_dir, meta_filename)
 
         if not os.path.exists(meta_file_path):
@@ -363,10 +424,10 @@ class DatabaseRequestHandler(http.server.SimpleHTTPRequestHandler):
             with open(meta_file_path, "r", encoding="utf-8") as f:
                 content = f.read()
 
-            pdf_filename = f"meta_{generation}.pdf"
+            pdf_filename = f"meta_{parsed_generation}.pdf"
 
             # Try to generate PDF using available methods
-            pdf_bytes = self._generate_pdf(content, generation)
+            pdf_bytes = self._generate_pdf(content, str(parsed_generation))
 
             if pdf_bytes is None:
                 print("[SERVER] All PDF generation methods failed, serving text")
@@ -768,7 +829,12 @@ def create_handler_factory(search_root):
     return handler_factory
 
 
-def start_server(port: int, search_root: str, db_path: Optional[str] = None):
+def start_server(
+    port: int,
+    search_root: str,
+    db_path: Optional[str] = None,
+    host: str = "127.0.0.1",
+):
     """Start the HTTP server."""
     # Change to the webui directory inside the shinka package to serve static files
     webui_dir = os.path.dirname(__file__)
@@ -785,11 +851,12 @@ def start_server(port: int, search_root: str, db_path: Optional[str] = None):
     handler_factory = create_handler_factory(search_root)
 
     # Reuse the socket so you can restart quickly
-    class ReusableTCPServer(socketserver.TCPServer):
+    class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
+        daemon_threads = True
 
-    with ReusableTCPServer(("", port), handler_factory) as httpd:
-        msg = f"\n[*] Serving http://0.0.0.0:{port}  (Ctrl+C to stop)"
+    with ReusableTCPServer((host, port), handler_factory) as httpd:
+        msg = f"\n[*] Serving http://{host}:{port}  (Ctrl+C to stop)"
         print(msg)
         httpd.serve_forever()
 
@@ -826,6 +893,12 @@ def main():
         default=None,
         help="Path to a specific database file to serve.",
     )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host interface to bind (default: 127.0.0.1).",
+    )
     args = parser.parse_args()
 
     # Resolve the root directory to an absolute path
@@ -840,7 +913,7 @@ def main():
     # Kick off the HTTP server in a daemon thread.
     server_thread = threading.Thread(
         target=start_server,
-        args=(args.port, search_root, args.db),
+        args=(args.port, search_root, args.db, args.host),
         daemon=True,
     )
     server_thread.start()

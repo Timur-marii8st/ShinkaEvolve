@@ -5756,13 +5756,13 @@ ${'='.repeat(80)}
                     <td>${prog.original_rank}</td>
                     <td>${prog.generation}</td>
                     <td style="text-align: center; color: ${prog.in_archive ? '#28a745' : '#6c757d'}; font-weight: bold;">${archiveStatus}</td>
-                    <td>${prog.metadata.patch_name || 'unnamed'}</td>
-                    <td>${prog.metadata.patch_type || 'N/A'}</td>
+                    <td>${escapeHtml(String((prog.metadata && prog.metadata.patch_name) || 'unnamed'))}</td>
+                    <td>${escapeHtml(String((prog.metadata && prog.metadata.patch_type) || 'N/A'))}</td>
                     <td>${islandIdx}</td>
                     <td>${scoreDisplay}</td>
                     <td>${apiCost}</td>
-                    <td>${complexity}</td>
-                    <td>${model}</td>
+                    <td>${escapeHtml(String(complexity))}</td>
+                    <td>${escapeHtml(String(model))}</td>
                 `;
                 tableBody.appendChild(row);
             });
@@ -7771,11 +7771,17 @@ ${'='.repeat(80)}
             items.append("div")
                 .attr("class", "timeline-content")
                 .html(d => {
-                        const description = d.metadata.patch_description ? `<p><strong>Description:</strong> ${d.metadata.patch_description}</p>` : '';
+                        const patchName = escapeHtml(String((d.metadata && d.metadata.patch_name) || "unnamed"));
+                        const patchType = escapeHtml(String((d.metadata && d.metadata.patch_type) || "N/A"));
+                        const descriptionText = (d.metadata && d.metadata.patch_description)
+                            ? escapeHtml(String(d.metadata.patch_description))
+                            : "";
+                        const description = descriptionText ? `<p><strong>Description:</strong> ${descriptionText}</p>` : '';
+                        const safeId = encodeURIComponent(String(d.id || ""));
                         return `
-                        <h4>Gen ${d.generation}: <span style="font-weight: normal;">${d.metadata.patch_name || 'unnamed'}</span></h4>
-                        <p><strong>ID:</strong> <a href="#" onclick="event.preventDefault(); event.stopPropagation(); selectNodeById('${d.id}', false, false);">${d.id}</a></p>
-                        <p><strong>Type:</strong> ${d.metadata.patch_type || 'N/A'}</p>
+                        <h4>Gen ${d.generation}: <span style="font-weight: normal;">${patchName}</span></h4>
+                        <p><strong>ID:</strong> <a href="#" onclick="event.preventDefault(); event.stopPropagation(); selectNodeById(decodeURIComponent('${safeId}'), false, false);">${escapeHtml(String(d.id || ''))}</a></p>
+                        <p><strong>Type:</strong> ${patchType}</p>
                         <p><strong>Score:</strong> ${formatScore(d.combined_score)}</p>
                         ${description}
                         `;

@@ -4,6 +4,7 @@ defaults:
   - evolution@_global_: small_budget
   - task@_global_: circle_packing
   - cluster@_global_: local
+  - visual_testing@_global_: default
   - variant@_global_: circle_packing_example
 
 verbose: false

@@ -98,6 +98,23 @@ class MetricsRegistry:
         
         logger.debug("Registered 6 game metrics")
         
+        # VLM-based visual metrics (optional - requires Playwright)
+        try:
+            from shinka.metrics.visual_vlm import (
+                VLMVisualQualityMetric,
+                ButtonFunctionalityMetric,
+                ResponsiveDesignMetric,
+            )
+            
+            # Note: VLM metrics are NOT auto-registered because they require
+            # running application and API keys. They must be explicitly added
+            # by Architect Agent when appropriate.
+            
+            logger.debug("VLM metrics available (not auto-registered)")
+        
+        except ImportError as e:
+            logger.debug(f"VLM metrics not available: {e}")
+        
         self._initialized = True
         logger.info(f"Metrics registry initialized with {len(self._metrics)} metrics")
     

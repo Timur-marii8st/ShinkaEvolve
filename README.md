@@ -69,6 +69,33 @@ result = orchestrator.initialize_generation_zero(
 
 See [Project Mode Documentation](docs/project_mode.md) for details.
 
+### Containerized Project Mode + Visual Testing
+
+Run evolution inside a dedicated container and keep visual testing as sidecar orchestration:
+
+```bash
+# Start evolution workspace container (safe default: no docker.sock)
+docker-compose -f docker/docker-compose.evolution.yml up -d --build
+
+# Open shell in evolution container
+docker-compose -f docker/docker-compose.evolution.yml exec evolution bash
+
+# Run your evolution command from /workspace
+shinka_launch variant=project_mode_example
+```
+
+Enable in-container Docker orchestration for visual tests only when needed:
+
+```bash
+docker-compose -f docker/docker-compose.evolution.yml --profile docker-orchestration up -d --build
+docker-compose -f docker/docker-compose.evolution.yml exec evolution-docker bash
+```
+
+Notes:
+- `docker/docker-compose.evolution.yml` mounts your repository into `/workspace`.
+- Docker socket is disabled by default. The `docker-orchestration` profile explicitly enables `/var/run/docker.sock`.
+- On Windows, replace socket mount with Docker named pipe (`//./pipe/docker_engine`) in compose.
+
 ## Installation & Quick Start 🚀
 
 ```bash

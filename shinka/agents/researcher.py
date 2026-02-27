@@ -6,6 +6,7 @@ This agent performs deep research before implementation:
 - Analyzes technology stacks
 - Generates Product Requirements Document (PRD)
 - Identifies best practices and patterns
+- Proposes quality metrics based on research
 """
 
 import logging
@@ -13,6 +14,12 @@ import json
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
+
+# Import metrics proposal module
+from shinka.agents.research_metrics import (
+    propose_quality_metrics,
+    add_metrics_to_prd
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +33,7 @@ class ResearchResult:
     competitors: List[Dict[str, Any]] = None
     tech_stack: Dict[str, Any] = None
     best_practices: List[str] = None
+    proposed_metrics: List[Dict[str, Any]] = None  # NEW: Proposed quality metrics
     error_message: Optional[str] = None
     research_log: Optional[str] = None
     metadata: Dict[str, Any] = None
@@ -37,6 +45,8 @@ class ResearchResult:
             self.tech_stack = {}
         if self.best_practices is None:
             self.best_practices = []
+        if self.proposed_metrics is None:
+            self.proposed_metrics = []
         if self.metadata is None:
             self.metadata = {}
 
@@ -85,20 +95,6 @@ class ResearchAgent:
                 logger.info(f"Search tool provided: {type(self.search_tool).__name__}")
             else:
                 logger.info("Search tool will be auto-created on first use")
-        """
-        Initialize the research agent.
-        
-        Args:
-            llm_client: LLM client for generating PRD and analysis
-            search_tool: Optional search tool (e.g., web search API)
-            verbose: Enable verbose logging
-        """
-        self.llm_client = llm_client
-        self.search_tool = search_tool
-        self.verbose = verbose
-        
-        if self.verbose:
-            logger.info("Research agent initialized")
 
     def research_project(
         self,
@@ -158,6 +154,21 @@ class ResearchAgent:
             )
             research_log.append("Generated PRD")
             
+            # Step 5: Propose quality metrics (NEW!)
+            proposed_metrics = self._propose_quality_metrics(
+                project_idea=project_idea,
+                domain=domain,
+                target_language=target_language,
+                competitors=competitors,
+                best_practices=best_practices
+            )
+            research_log.append(f"Proposed {len(proposed_metrics)} quality metrics")
+            
+            # Step 6: Add metrics section to PRD
+            if proposed_metrics:
+                prd = self._add_metrics_to_prd(prd, proposed_metrics)
+                research_log.append("Added metrics section to PRD")
+            
             if self.verbose:
                 logger.info("Research completed successfully")
             
@@ -167,6 +178,7 @@ class ResearchAgent:
                 competitors=competitors,
                 tech_stack=tech_stack,
                 best_practices=best_practices,
+                proposed_metrics=proposed_metrics,  # NEW!
                 research_log="\n".join(research_log),
                 metadata={
                     "project_idea": project_idea[:200],
@@ -642,3 +654,38 @@ class ResearchAgent:
         
         if self.verbose:
             logger.info(f"PRD saved to: {output_path}")
+
+    
+    def _propose_quality_metrics(
+        self,
+        project_idea: str,
+        domain: Optional[str],
+        target_language: str,
+        competitors: List[Dict[str, Any]],
+        best_practices: List[str]
+    ) -> List[Dict[str, Any]]:
+        """
+        Propose quality metrics based on research findings.
+        
+        Delegates to research_metrics module.
+        """
+        return propose_quality_metrics(
+            project_idea=project_idea,
+            domain=domain,
+            target_language=target_language,
+            competitors=competitors,
+            best_practices=best_practices,
+            llm_client=self.llm_client
+        )
+    
+    def _add_metrics_to_prd(
+        self,
+        prd: str,
+        metrics: List[Dict[str, Any]]
+    ) -> str:
+        """
+        Add metrics section to PRD.
+        
+        Delegates to research_metrics module.
+        """
+        return add_metrics_to_prd(prd, metrics)

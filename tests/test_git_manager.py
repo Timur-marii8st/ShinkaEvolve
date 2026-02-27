@@ -15,7 +15,7 @@ def temp_repo():
     """Create a temporary directory for testing."""
     temp_dir = tempfile.mkdtemp()
     yield Path(temp_dir)
-    shutil.rmtree(temp_dir)
+    shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def test_git_manager_init(temp_repo):
@@ -63,16 +63,16 @@ def test_create_branch(temp_repo):
 def test_commit_changes(temp_repo):
     """Test committing changes."""
     git_mgr = GitManager(str(temp_repo))
-    git_mgr.init_repository({"test.txt": "initial"})
-    
+    initial_commit = git_mgr.init_repository({"test.txt": "initial"})
+
     # Modify file
     (temp_repo / "test.txt").write_text("modified")
-    
+
     # Commit changes
     new_commit = git_mgr.commit_changes("Updated test.txt")
-    
+
     assert len(new_commit) == 40
-    assert new_commit != git_mgr.get_current_commit()  # Should be different from HEAD
+    assert new_commit != initial_commit  # New commit must differ from initial
 
 
 def test_get_diff(temp_repo):

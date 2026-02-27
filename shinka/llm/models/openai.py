@@ -38,6 +38,8 @@ def query_openai(
     **kwargs,
 ) -> QueryResult:
     """Query OpenAI model."""
+    request_kwargs = dict(kwargs)
+    request_kwargs.setdefault("timeout", 120)
     new_msg_history = msg_history + [{"role": "user", "content": msg}]
     if output_model is None:
         response = client.responses.create(
@@ -46,13 +48,17 @@ def query_openai(
                 {"role": "system", "content": system_msg},
                 *new_msg_history,
             ],
-            **kwargs,
+            **request_kwargs,
         )
-        try:
-            content = response.output[0].content[0].text
-        except Exception:
-            # Reasoning models - ResponseOutputMessage
+        # Reasoning models prefix output with a system message at index 0;
+        # the actual text reply is at index 1. Fall back to index 0 for
+        # standard models where there is only one output item.
+        if len(response.output) > 1:
             content = response.output[1].content[0].text
+        elif len(response.output) == 1:
+            content = response.output[0].content[0].text
+        else:
+            raise ValueError(f"Unexpected empty output from model {model}")
         new_msg_history.append({"role": "assistant", "content": content})
     else:
         response = client.responses.parse(
@@ -62,12 +68,17 @@ def query_openai(
                 *new_msg_history,
             ],
             text_format=output_model,
-            **kwargs,
+            **request_kwargs,
         )
         content = response.output_parsed
-        new_content = ""
-        for i in content:
-            new_content += i[0] + ":" + i[1] + "\n"
+        # output_parsed is a Pydantic model instance; convert to a
+        # key:value string so it can be stored in msg_history as text.
+        if hasattr(content, "model_dump"):
+            new_content = "\n".join(
+                f"{k}:{v}" for k, v in content.model_dump().items()
+            )
+        else:
+            new_content = str(content)
         new_msg_history.append({"role": "assistant", "content": new_content})
 
     input_cost = OPENAI_MODELS[model]["input_price"] * response.usage.input_tokens
@@ -78,7 +89,7 @@ def query_openai(
         system_msg=system_msg,
         new_msg_history=new_msg_history,
         model_name=model,
-        kwargs=kwargs,
+        kwargs=request_kwargs,
         input_tokens=response.usage.input_tokens,
         output_tokens=response.usage.output_tokens,
         cost=input_cost + output_cost,

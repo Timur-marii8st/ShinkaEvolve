@@ -45,6 +45,7 @@ class TestEnsembleIntegration:
             use_ensemble_judge=False,  # Disable ensemble
             novelty_llm_models=["gpt-4o-mini"],
             embedding_model=None,  # Disable embedding to avoid API key requirement
+            dangerous_allow_host_execution=True,
         )
         
         job_config = LocalJobConfig()
@@ -74,6 +75,7 @@ class TestEnsembleIntegration:
             novelty_voting_strategy="weighted_average",
             novelty_decision_threshold=0.6,
             embedding_model=None,  # Disable embedding
+            dangerous_allow_host_execution=True,
         )
         
         job_config = LocalJobConfig()
@@ -111,6 +113,7 @@ class TestEnsembleIntegration:
                 novelty_llm_models=["gpt-4o-mini", "gpt-4o"],
                 novelty_voting_strategy=strategy,
                 embedding_model=None,  # Disable embedding
+                dangerous_allow_host_execution=True,
             )
             
             job_config = LocalJobConfig()
@@ -137,6 +140,7 @@ class TestEnsembleIntegration:
             novelty_llm_models=["gpt-4o-mini"],
             novelty_voting_strategy="invalid_strategy",  # Invalid
             embedding_model=None,  # Disable embedding
+            dangerous_allow_host_execution=True,
         )
         
         job_config = LocalJobConfig()
@@ -163,6 +167,7 @@ class TestEnsembleIntegration:
             use_ensemble_judge=True,
             novelty_llm_models=None,  # No models
             embedding_model=None,  # Disable embedding
+            dangerous_allow_host_execution=True,
         )
         
         job_config = LocalJobConfig()
@@ -190,6 +195,7 @@ class TestEnsembleIntegration:
             novelty_llm_models=["gpt-4o-mini", "gpt-4o"],
             use_async_judges=True,  # Enable async
             embedding_model=None,  # Disable embedding
+            dangerous_allow_host_execution=True,
         )
         
         job_config = LocalJobConfig()
@@ -213,6 +219,7 @@ class TestEnsembleIntegration:
             max_parallel_jobs=1,
             results_dir=temp_dir,
             embedding_model=None,  # Disable embedding
+            dangerous_allow_host_execution=True,
             # No ensemble parameters - should use single judge
         )
         

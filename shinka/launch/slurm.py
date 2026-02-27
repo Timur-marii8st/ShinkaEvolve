@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,6 +27,8 @@ CACHE_MANIFEST = DOCKER_CACHE_DIR / "cache_manifest.json"
 
 # track local jobs for status checks
 LOCAL_JOBS: dict[str, dict] = {}
+GPU_ALLOCATION_LOCK = threading.Lock()
+RESERVED_GPU_IDS: set[str] = set()
 
 
 def load_cache_manifest():
@@ -320,11 +323,18 @@ def launch_local_subprocess(
     job_id: str,
     cmd: list[str],
     gpus: int,
+    stdout_path: Optional[str] = None,
+    stderr_path: Optional[str] = None,
 ):
     """Wait for free gpus then launch async."""
 
     def runner():
+        reserved = []
+        stdout_fh = None
+        stderr_fh = None
         while True:
+            if gpus <= 0:
+                break
             res = subprocess.run(
                 [
                     "nvidia-smi",
@@ -334,20 +344,56 @@ def launch_local_subprocess(
                 capture_output=True,
                 text=True,
             )
-            lines = res.stdout.strip().splitlines()
+            if res.returncode != 0:
+                logger.warning(
+                    "nvidia-smi unavailable for local job %s, launching without GPU reservation",
+                    job_id,
+                )
+                break
+            lines = [line for line in res.stdout.strip().splitlines() if line.strip()]
             free = []
             for ln in lines:
-                idx, mem_used = [x.strip() for x in ln.split(",")]
+                try:
+                    idx, mem_used = [x.strip() for x in ln.split(",")]
+                except ValueError:
+                    continue
                 if mem_used == "0":
                     free.append(idx)
-            if len(free) >= gpus:
-                os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(free[:gpus])
-                proc = subprocess.Popen(cmd)
-                LOCAL_JOBS[job_id]["popen"] = proc
-                break
+            with GPU_ALLOCATION_LOCK:
+                free_unreserved = [idx for idx in free if idx not in RESERVED_GPU_IDS]
+                if len(free_unreserved) >= gpus:
+                    reserved = free_unreserved[:gpus]
+                    RESERVED_GPU_IDS.update(reserved)
+                    break
             time.sleep(5)
+        try:
+            proc_env = os.environ.copy()
+            if reserved:
+                proc_env["CUDA_VISIBLE_DEVICES"] = ",".join(reserved)
+            if stdout_path:
+                stdout_fh = open(stdout_path, "a", encoding="utf-8")
+            if stderr_path:
+                stderr_fh = open(stderr_path, "a", encoding="utf-8")
+            proc = subprocess.Popen(
+                cmd,
+                env=proc_env,
+                stdout=stdout_fh,
+                stderr=stderr_fh,
+            )
+            LOCAL_JOBS[job_id]["popen"] = proc
+            LOCAL_JOBS[job_id]["reserved_gpus"] = reserved
+            proc.wait()
+        finally:
+            if stdout_fh:
+                stdout_fh.close()
+            if stderr_fh:
+                stderr_fh.close()
+            if reserved:
+                with GPU_ALLOCATION_LOCK:
+                    for idx in reserved:
+                        RESERVED_GPU_IDS.discard(idx)
 
-    LOCAL_JOBS[job_id] = {"popen": None}
+    LOCAL_JOBS[job_id] = {"popen": None, "reserved_gpus": []}
     t = threading.Thread(target=runner, daemon=True)
     t.start()
 
@@ -372,16 +418,27 @@ def submit_local_docker(
     os.makedirs(log_dir_path, exist_ok=True)
     image_name = get_local_image(image)
     image_file = f"{image.replace('/', '_').replace(':', '_')}.tar"
-    # build bash command with logging
-    full = (
-        f"if [ -f '{DOCKER_CACHE_DIR}/{image_file}' ]; then "
-        f"docker load < '{DOCKER_CACHE_DIR}/{image_file}'; "
-        f"else docker pull {image_name}; fi; "
-        f"docker run --rm {docker_flags} {image_name} "
-        f"{' '.join(cmd)} >> {log_dir}/job_log.out "
-        f"2>> {log_dir}/job_log.err"
+    image_tar = DOCKER_CACHE_DIR / image_file
+    if image_tar.exists():
+        subprocess.run(["docker", "load", "-i", str(image_tar)], check=False)
+    else:
+        subprocess.run(["docker", "pull", image_name], check=False)
+
+    docker_cmd = [
+        "docker",
+        "run",
+        "--rm",
+        *shlex.split(docker_flags),
+        image_name,
+        *[str(part) for part in cmd],
+    ]
+    launch_local_subprocess(
+        job_id,
+        docker_cmd,
+        gpus,
+        stdout_path=str(log_dir_path / "job_log.out"),
+        stderr_path=str(log_dir_path / "job_log.err"),
     )
-    launch_local_subprocess(job_id, ["bash", "-lc", full], gpus)
     if verbose:
         logger.info(f"Submitted local Docker job {job_id}")
     return job_id
@@ -405,15 +462,18 @@ def submit_local_conda(
     log_dir = os.path.abspath(log_dir)
     os.makedirs(log_dir, exist_ok=True)
     modules = modules or []
-    loads = "; ".join([f"module load {m}" for m in modules])
-    full_cmd = (
-        f"module --quiet purge; {loads}; "
-        f"source $(conda info --base)/etc/profile.d/conda.sh; "
-        f"conda activate {conda_env}; "
-        f"{' '.join(cmd)} >> {log_dir}/job_log.out "
-        f"2>> {log_dir}/job_log.err"
+    if modules:
+        logger.warning("Ignoring local module loading for secure local conda launch: %s", modules)
+    run_cmd = [str(part) for part in cmd]
+    if conda_env:
+        run_cmd = ["conda", "run", "-n", conda_env, *run_cmd]
+    launch_local_subprocess(
+        job_id,
+        run_cmd,
+        gpus,
+        stdout_path=os.path.join(log_dir, "job_log.out"),
+        stderr_path=os.path.join(log_dir, "job_log.err"),
     )
-    launch_local_subprocess(job_id, ["bash", "-lc", full_cmd], gpus)
     if verbose:
         logger.info(f"Submitted local Conda job {job_id}")
     return job_id
@@ -422,22 +482,23 @@ def submit_local_conda(
 def get_job_status(job_id: str) -> Optional[str]:
     """Get status for Slurm or local jobs."""
     if job_id.startswith("local-"):
-        job = LOCAL_JOBS.get(job_id)
-        if not job:
-            return None
-        proc = job.get("popen")
-        if proc and proc.poll() is None:
-            return job_id
-        return ""
+        with GPU_ALLOCATION_LOCK:
+            job = LOCAL_JOBS.get(job_id)
+            if not job:
+                return None
+            proc = job.get("popen")
+            running = proc is not None and proc.poll() is None
+        return job_id if running else ""
     try:
         result = subprocess.run(
             ["squeue", "-j", str(job_id), "--noheader"],
             capture_output=True,
             text=True,
             check=True,
+            timeout=10,
         )
         return result.stdout.strip()
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
 
 

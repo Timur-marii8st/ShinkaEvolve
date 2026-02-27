@@ -40,6 +40,7 @@ def query_openrouter(
     
     unsupported_params = ['max_output_tokens', 'reasoning', 'thinking', 'extra_body']
     filtered_kwargs = {k: v for k, v in kwargs.items() if k not in unsupported_params}
+    filtered_kwargs.setdefault("timeout", 120)
     
     new_msg_history = msg_history + [{"role": "user", "content": msg}]
 
@@ -81,7 +82,7 @@ def query_openrouter(
         system_msg=system_msg,
         new_msg_history=new_msg_history,
         model_name=model,
-        kwargs=kwargs,
+        kwargs=filtered_kwargs,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cost=total_cost,

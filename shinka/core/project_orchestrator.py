@@ -14,6 +14,7 @@ from shinka.database import Program
 from shinka.agents import ResearchAgent, ArchitectAgent, OpenHandsDeveloper, PredatorAgent
 from shinka.utils import GitManager
 from shinka.core.fitness import FitnessCalculator, FitnessWeights
+from shinka.launch.docker_manager import run_visual_test_with_docker
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,20 @@ class ProjectOrchestrator:
         results_dir: str = "./results",
         fitness_weights: Optional[FitnessWeights] = None,
         use_quality_metrics: bool = True,
+        use_visual_testing: bool = False,
+        visual_testing_strategy: str = "hybrid",
+        vlm_provider: str = "openai",
+        vlm_model: Optional[str] = None,
+        visual_test_buttons: bool = True,
+        visual_test_responsive: bool = True,
+        visual_max_buttons_per_page: int = 10,
+        visual_app_port: int = 3000,
+        visual_healthcheck_timeout: int = 60,
+        visual_healthcheck_interval: int = 2,
+        visual_fail_as_zero: bool = True,
+        visual_default_routes: Optional[List[str]] = None,
+        max_generations: Optional[int] = None,
+        visual_hybrid_interval: int = 10,
         verbose: bool = True
     ):
         """Initialize the orchestrator."""
@@ -68,6 +83,20 @@ class ProjectOrchestrator:
         self.predator_agent = predator_agent
         self.results_dir = Path(results_dir)
         self.use_quality_metrics = use_quality_metrics
+        self.use_visual_testing = use_visual_testing
+        self.visual_testing_strategy = visual_testing_strategy
+        self.vlm_provider = vlm_provider
+        self.vlm_model = vlm_model
+        self.visual_test_buttons = visual_test_buttons
+        self.visual_test_responsive = visual_test_responsive
+        self.visual_max_buttons_per_page = visual_max_buttons_per_page
+        self.visual_app_port = visual_app_port
+        self.visual_healthcheck_timeout = visual_healthcheck_timeout
+        self.visual_healthcheck_interval = visual_healthcheck_interval
+        self.visual_fail_as_zero = visual_fail_as_zero
+        self.visual_default_routes = visual_default_routes or ["/"]
+        self.max_generations = max_generations
+        self.visual_hybrid_interval = visual_hybrid_interval
         self.verbose = verbose
         
         # Initialize fitness calculator with custom weights
@@ -77,6 +106,13 @@ class ProjectOrchestrator:
             logger.info("Project Orchestrator initialized")
             if self.architect_agent:
                 logger.info("Architect Agent enabled - quality metrics will be defined")
+            if self.use_visual_testing:
+                logger.info(
+                    "Visual Testing enabled - "
+                    f"strategy: {visual_testing_strategy}, "
+                    f"VLM: {vlm_provider}/{vlm_model or 'default'}, "
+                    f"fail_as_zero: {visual_fail_as_zero}"
+                )
     
     def initialize_generation_zero(
         self,
@@ -121,10 +157,14 @@ class ProjectOrchestrator:
                     )
                 
                 prd = research_result.prd
+                proposed_metrics = research_result.proposed_metrics  # NEW!
                 generation_log.append("PRD generated successfully")
+                if proposed_metrics:
+                    generation_log.append(f"Research proposed {len(proposed_metrics)} quality metrics")
             else:
                 # Use template or basic PRD
                 prd = self._create_basic_prd(project_idea, project_language)
+                proposed_metrics = None
                 generation_log.append("Using basic PRD template")
             
             # Step 1.5: Architect Agent defines quality metrics (NEW!)
@@ -137,7 +177,8 @@ class ProjectOrchestrator:
                     quality_contract = self.architect_agent.define_quality_contract(
                         prd=prd,
                         project_language=project_language,
-                        project_domain=project_domain
+                        project_domain=project_domain,
+                        proposed_metrics=proposed_metrics  # NEW: Pass proposed metrics!
                     )
                     
                     # Append metrics to PRD
@@ -214,7 +255,7 @@ class ProjectOrchestrator:
                 generation_log="\n".join(generation_log)
             )
     
-    def evolve_project(
+    async def evolve_project(
         self,
         parent_program: Program,
         generation: int,
@@ -292,6 +333,42 @@ class ProjectOrchestrator:
             else:
                 generation_log.append("No developer agent - manual changes required")
             
+            # Step 3.5: Visual Testing (if enabled and should run)
+            visual_vlm_results = None
+            if self._should_run_visual_testing(generation, parent_program):
+                if self.verbose:
+                    logger.info("Step 3.5: Running visual testing...")
+                
+                try:
+                    # Create temporary program for visual testing
+                    temp_program = Program(
+                        id=f"gen_{generation}_temp",
+                        code="",
+                        combined_score=0.0,
+                        generation=generation,
+                        repo_path=str(new_repo),
+                        artifacts=parent_program.artifacts.copy()
+                    )
+                    
+                    visual_vlm_results = await self._run_visual_testing(
+                        program=temp_program,
+                        generation=generation
+                    )
+                    
+                    avg_score = (
+                        visual_vlm_results.get("overall_scores", {}).get("average", 0.0)
+                    )
+                    generation_log.append(
+                        f"Visual testing complete: Score {avg_score:.1f}/10"
+                    )
+                
+                except Exception as e:
+                    logger.warning(f"Visual testing failed: {e}")
+                    generation_log.append(f"Visual testing failed: {e}")
+                    if self.visual_fail_as_zero:
+                        visual_vlm_results = self._build_failed_visual_result(str(e))
+                        generation_log.append("Visual testing fallback applied: score=0.0")
+            
             # Step 4: Commit changes
             commit_hash = self.git_manager.commit_changes(
                 message=f"Generation {generation}: {mutation_strategy}",
@@ -334,11 +411,25 @@ class ProjectOrchestrator:
             fitness, test_results = self._evaluate_project(
                 new_repo, test_suites, 
                 parent_test_results=parent_test_results,
-                quality_contract=quality_contract  # Pass quality contract
+                quality_contract=quality_contract,  # Pass quality contract
+                visual_vlm_results=visual_vlm_results  # Pass VLM results
             )
             generation_log.append(f"Fitness: {fitness:.3f}")
             
             # Step 7: Create new program
+            artifacts = {
+                "prd": prd,
+                "test_suites": test_suites,
+                "test_results": test_results,
+                "mutation_strategy": mutation_strategy,
+                "language": parent_program.artifacts.get("language"),
+                "domain": parent_program.artifacts.get("domain")
+            }
+            
+            # Add visual testing results if available
+            if visual_vlm_results:
+                artifacts["visual_testing"] = visual_vlm_results
+            
             new_program = Program(
                 id=f"gen_{generation}_{parent_program.id}",
                 code="",  # No single file in project mode
@@ -348,14 +439,7 @@ class ProjectOrchestrator:
                 repo_path=str(new_repo),
                 git_branch=branch_name,
                 git_commit=commit_hash,
-                artifacts={
-                    "prd": prd,
-                    "test_suites": test_suites,
-                    "test_results": test_results,
-                    "mutation_strategy": mutation_strategy,
-                    "language": parent_program.artifacts.get("language"),
-                    "domain": parent_program.artifacts.get("domain")
-                }
+                artifacts=artifacts
             )
             
             return ProjectEvolutionResult(
@@ -428,7 +512,8 @@ class ProjectOrchestrator:
         repo_path: Path,
         test_suites: List[str],
         parent_test_results: Optional[Dict[str, Any]] = None,
-        quality_contract: Optional[Dict[str, Any]] = None
+        quality_contract: Optional[Dict[str, Any]] = None,
+        visual_vlm_results: Optional[Dict[str, Any]] = None
     ) -> Tuple[float, Dict[str, Any]]:
         """
         Evaluate project using multi-component fitness.
@@ -447,7 +532,8 @@ class ProjectOrchestrator:
             test_results = {"status": "no_tests", "message": "No tests available"}
             fitness, components = self.fitness_calculator.calculate(
                 test_results={'passed': 0, 'total': 0},
-                parent_test_results=parent_test_results
+                parent_test_results=parent_test_results,
+                visual_vlm_results=visual_vlm_results,
             )
             test_results['fitness'] = fitness
             test_results['fitness_components'] = components.to_dict()
@@ -533,7 +619,8 @@ class ProjectOrchestrator:
                 parent_test_results=parent_test_results,
                 code_metrics=code_metrics,
                 coverage_data=coverage_data,
-                quality_metrics_results=quality_metrics_results
+                quality_metrics_results=quality_metrics_results,
+                visual_vlm_results=visual_vlm_results
             )
             
             # Add fitness components to results
@@ -551,7 +638,8 @@ class ProjectOrchestrator:
             test_results = {"status": "timeout", "message": "Tests timed out"}
             fitness, components = self.fitness_calculator.calculate(
                 test_results={'passed': 0, 'total': 1},  # Treat as failure
-                parent_test_results=parent_test_results
+                parent_test_results=parent_test_results,
+                visual_vlm_results=visual_vlm_results,
             )
             test_results['fitness'] = fitness
             test_results['fitness_components'] = components.to_dict()
@@ -562,7 +650,8 @@ class ProjectOrchestrator:
             test_results = {"status": "no_pytest", "message": "pytest not installed"}
             fitness, components = self.fitness_calculator.calculate(
                 test_results={'passed': 0, 'total': 0},
-                parent_test_results=parent_test_results
+                parent_test_results=parent_test_results,
+                visual_vlm_results=visual_vlm_results,
             )
             test_results['fitness'] = fitness
             test_results['fitness_components'] = components.to_dict()
@@ -573,7 +662,8 @@ class ProjectOrchestrator:
             test_results = {"status": "error", "message": str(e)}
             fitness, components = self.fitness_calculator.calculate(
                 test_results={'passed': 0, 'total': 1},
-                parent_test_results=parent_test_results
+                parent_test_results=parent_test_results,
+                visual_vlm_results=visual_vlm_results,
             )
             test_results['fitness'] = fitness
             test_results['fitness_components'] = components.to_dict()
@@ -701,3 +791,139 @@ class ProjectOrchestrator:
         except Exception as e:
             logger.warning(f"Quality metrics evaluation failed: {e}")
             return None
+    
+    def _should_run_visual_testing(
+        self,
+        generation: int,
+        program: Program
+    ) -> bool:
+        """
+        Determine if visual testing should run for this generation.
+
+        Strategies:
+        - "always"     — run every generation
+        - "never"      — never run
+        - "final_only" — run only on the last generation (requires max_generations)
+        - "hybrid"     — run every visual_hybrid_interval-th generation
+                         and always on the final generation (requires max_generations)
+
+        Args:
+            generation: Current generation number
+            program: Program to potentially test
+
+        Returns:
+            True if visual testing should run
+        """
+        if not self.use_visual_testing:
+            return False
+
+        if self.visual_testing_strategy == "always":
+            return True
+
+        elif self.visual_testing_strategy == "never":
+            return False
+
+        elif self.visual_testing_strategy == "final_only":
+            if self.max_generations is not None and generation >= self.max_generations - 1:
+                logger.info(f"Visual testing: final generation (gen {generation})")
+                return True
+            return False
+
+        elif self.visual_testing_strategy == "hybrid":
+            # Every N-th generation
+            if self.visual_hybrid_interval > 0 and generation % self.visual_hybrid_interval == 0:
+                logger.info(
+                    f"Visual testing: every {self.visual_hybrid_interval}th generation "
+                    f"(gen {generation})"
+                )
+                return True
+            # Always run on the final generation (if known)
+            if self.max_generations is not None and generation >= self.max_generations - 1:
+                logger.info(f"Visual testing: final generation (gen {generation})")
+                return True
+            return False
+
+        else:
+            logger.warning(f"Unknown visual testing strategy: {self.visual_testing_strategy}")
+            return False
+    
+    async def _run_visual_testing(
+        self,
+        program: Program,
+        generation: int
+    ) -> Dict[str, Any]:
+        """
+        Run visual testing with Docker.
+        
+        Args:
+            program: Program to test
+            generation: Current generation number
+        
+        Returns:
+            Visual testing results
+        """
+        logger.info(f"Running visual testing for generation {generation}...")
+        
+        # Get routes from quality contract
+        routes = self._get_routes_from_contract(program)
+        
+        # Setup artifacts directory
+        artifacts_dir = Path(program.repo_path) / "artifacts" / "visual_testing"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Run visual testing
+        result = await run_visual_test_with_docker(
+            project_dir=Path(program.repo_path),
+            routes=routes,
+            vlm_provider=self.vlm_provider,
+            vlm_model=self.vlm_model,
+            artifacts_dir=artifacts_dir,
+            app_port=self.visual_app_port,
+            test_buttons=self.visual_test_buttons,
+            test_responsive=self.visual_test_responsive,
+            max_buttons_per_page=self.visual_max_buttons_per_page,
+            healthcheck_timeout=self.visual_healthcheck_timeout,
+            healthcheck_interval=self.visual_healthcheck_interval,
+        )
+        
+        avg_score = result.get("overall_scores", {}).get("average", 0.0)
+        logger.info(f"Visual testing complete: Score {avg_score:.1f}/10")
+
+        return result
+    
+    def _get_routes_from_contract(self, program: Program) -> List[str]:
+        """
+        Get routes from quality contract.
+        
+        Args:
+            program: Program with quality contract
+        
+        Returns:
+            List of routes to test (defaults to ["/"])
+        """
+        artifacts = program.artifacts or {}
+        contract = artifacts.get("quality_contract", {})
+        routes = contract.get("routes_to_test", self.visual_default_routes)
+
+        if not routes:
+            routes = artifacts.get("visual_testing_routes", self.visual_default_routes)
+
+        logger.debug(f"Routes to test: {routes}")
+        return routes
+
+    @staticmethod
+    def _build_failed_visual_result(error_message: str) -> Dict[str, Any]:
+        """Create a normalized failed visual testing result used for fail_as_zero."""
+        return {
+            "overall_scores": {
+                "average": 0.0,
+                "desktop_avg": 0.0,
+                "responsive_avg": 0.0,
+                "button_success_rate": 0.0,
+                "pages_tested": 0,
+                "pages_failed": 1,
+            },
+            "pages": [],
+            "summary": {"status": "error", "error": error_message},
+            "error": error_message,
+        }

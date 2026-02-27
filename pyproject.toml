@@ -45,9 +45,10 @@ dependencies = [
     "adjustText",
     "markdown",
     "aiofiles",
-    "google-generativeai",
-    "duckduckgo-search>=5.0.0",  # Free search for Research Agent
-    "openhands-sdk",
+    "google-genai",
+    "ddgs",  # Free search for Research Agent (formerly duckduckgo-search)
+    "playwright>=1.40.0",  # Headless browser for visual testing
+    "pillow>=10.0.0",  # Image processing
 ]
 
 [project.optional-dependencies]
@@ -58,10 +59,14 @@ visual = [
     "opencv-python>=4.8.0",  # Computer vision for visual metrics
     "scikit-image>=0.21.0",  # Image processing utilities
 ]
+openhands = [
+    "openhands-sdk",  # OpenHands Developer Agent (optional, has mock fallback)
+]
 all = [
     "tavily-python",
     "opencv-python>=4.8.0",
     "scikit-image>=0.21.0",
+    "openhands-sdk",
 ]
 
 [tool.setuptools]
@@ -76,6 +81,7 @@ include = ["shinka", "shinka.*"]
 [dependency-groups]
 dev = [
     "pytest>=6.0",
+    "ruff",
     "black",
     "isort",
     "flake8",

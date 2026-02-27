@@ -42,6 +42,8 @@ def query_anthropic(
     **kwargs,
 ) -> QueryResult:
     """Query Anthropic/Bedrock model."""
+    request_kwargs = dict(kwargs)
+    request_kwargs.setdefault("timeout", 120)
     new_msg_history = msg_history + [
         {
             "role": "user",
@@ -58,15 +60,19 @@ def query_anthropic(
             model=model,
             system=system_msg,
             messages=new_msg_history,
-            **kwargs,
+            **request_kwargs,
         )
-        # Separate thinking from non-thinking content
-        if len(response.content) == 1:
+        # Separate thinking from non-thinking content.
+        # Extended thinking responses: [ThinkingBlock, TextBlock].
+        # Standard responses: [TextBlock].
+        if len(response.content) == 0:
+            raise ValueError(f"Empty response content from model {model}")
+        elif len(response.content) == 1:
             thought = ""
-            content = response.content[0].text
+            content = getattr(response.content[0], "text", "")
         else:
-            thought = response.content[0].thinking
-            content = response.content[1].text
+            thought = getattr(response.content[0], "thinking", "")
+            content = getattr(response.content[1], "text", "")
     else:
         raise NotImplementedError("Structured output not supported for Anthropic.")
     new_msg_history.append(
@@ -88,7 +94,7 @@ def query_anthropic(
         system_msg=system_msg,
         new_msg_history=new_msg_history,
         model_name=model,
-        kwargs=kwargs,
+        kwargs=request_kwargs,
         input_tokens=response.usage.input_tokens,
         output_tokens=response.usage.output_tokens,
         cost=input_cost + output_cost,

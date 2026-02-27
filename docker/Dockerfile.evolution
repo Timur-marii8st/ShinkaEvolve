@@ -1,0 +1,23 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+# docker-cli is required because project mode can orchestrate docker compose
+# for visual testing from inside this container.
+RUN apt-get update && apt-get install -y \
+    docker.io \
+    git \
+    curl \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+
+# Install project dependencies.
+COPY pyproject.toml /workspace/pyproject.toml
+COPY shinka /workspace/shinka
+RUN pip install --no-cache-dir -e /workspace
+
+# Keep workspace mount-friendly for iterative local development.
+CMD ["bash"]

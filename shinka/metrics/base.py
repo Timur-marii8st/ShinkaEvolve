@@ -14,6 +14,7 @@ class MetricCategory(Enum):
     GAME = "game"
     PERFORMANCE = "performance"
     ACCESSIBILITY = "accessibility"
+    CUSTOM = "custom"  # LLM-generated or domain-specific metrics
 
 
 @dataclass

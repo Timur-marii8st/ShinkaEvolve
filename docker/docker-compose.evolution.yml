@@ -1,0 +1,28 @@
+version: "3.8"
+
+services:
+  evolution:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.evolution
+    working_dir: /workspace
+    volumes:
+      - ..:/workspace
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - VLM_PROVIDER=${VLM_PROVIDER:-openai}
+      - VLM_MODEL=${VLM_MODEL:-gpt-4o}
+    tty: true
+    stdin_open: true
+
+  # Use this profile only when you explicitly need container-managed Docker
+  # orchestration for visual tests and accept the host-docker trust boundary.
+  evolution-docker:
+    extends:
+      service: evolution
+    profiles: ["docker-orchestration"]
+    volumes:
+      - ..:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
